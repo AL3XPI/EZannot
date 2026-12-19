@@ -160,6 +160,8 @@ class InitialPanel(wx.Panel):
 			self.recent_list.SetItem(row,1,progress)
 			self.recent_list.SetItem(row,2,updated)
 			self.recent_list.SetItem(row,3,folder)
+		if self._recent_entries:
+			self.recent_list.Select(0)
 		self.on_recent_selection_changed(None)
 
 

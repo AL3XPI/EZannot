@@ -373,7 +373,7 @@ class AnnotationCanvas(wx.Panel):
 					is_vhov = self.hovered_vertex == (idx, vi)
 					rad = 5.5 if is_vhov else 4.0
 					gc.SetBrush(wx.Brush(wx.Colour(255, 255, 255) if is_vhov else wx.Colour(r, g, b)))
-					gc.SetPen(wx.Pen(wx.Colour(20, 20, 24), 1.5))
+					gc.SetPen(wx.Pen(wx.Colour(20, 20, 24), 1))
 					gc.DrawEllipse(cx - rad, cy - rad, rad * 2, rad * 2)
 
 			# Label pill
@@ -417,7 +417,7 @@ class AnnotationCanvas(wx.Panel):
 				for px, py in dpts:
 					cx, cy = self.image_to_canvas(px, py)
 					gc.SetBrush(wx.Brush(wx.Colour(r, g, b)))
-					gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 1.5))
+					gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 1))
 					gc.DrawEllipse(cx - 4, cy - 4, 8, 8)
 
 			if self.draft_mask_score is not None and len(dpts) >= 3:
@@ -429,7 +429,7 @@ class AnnotationCanvas(wx.Panel):
 				tw, th = gc.GetTextExtent(badge)
 				by = max(6.0, ly - th - 8.0)
 				gc.SetBrush(wx.Brush(wx.Colour(25, 30, 40, 220)))
-				gc.SetPen(wx.Pen(wx.Colour(r, g, b), 1.2))
+				gc.SetPen(wx.Pen(wx.Colour(r, g, b), 2))
 				gc.DrawRoundedRectangle(lx, by, tw + 12, th + 5, 4)
 				gc.DrawText(badge, lx + 6, by + 2.5)
 
@@ -446,7 +446,7 @@ class AnnotationCanvas(wx.Panel):
 		for px, py in self.fg_points:
 			cx, cy = self.image_to_canvas(px, py)
 			gc.SetBrush(wx.Brush(wx.Colour(46, 204, 113, 240)))
-			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 1.8))
+			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 2))
 			gc.DrawEllipse(cx - 7, cy - 7, 14, 14)
 			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 2))
 			gc.StrokeLine(cx - 3.5, cy, cx + 3.5, cy)
@@ -455,7 +455,7 @@ class AnnotationCanvas(wx.Panel):
 		for px, py in self.bg_points:
 			cx, cy = self.image_to_canvas(px, py)
 			gc.SetBrush(wx.Brush(wx.Colour(231, 76, 60, 240)))
-			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 1.8))
+			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 2))
 			gc.DrawEllipse(cx - 7, cy - 7, 14, 14)
 			gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), 2))
 			gc.StrokeLine(cx - 3.5, cy, cx + 3.5, cy)

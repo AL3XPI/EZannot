@@ -145,7 +145,7 @@ class EditorSidebar(wx.Panel):
 			self,
 			label=(
 				'Enter/C: Commit draft (no popup!)\n'
-				'A: Accept AI & next  •  N: No Subject\n'
+				'A: Accept AI && next  •  N: No Subject\n'
 				'R: Flag Review  •  ←/→: Prev / Next\n'
 				'Ctrl+Z/Y: Undo/Redo  •  Ctrl+C/V: Copy\n'
 				'Wheel: Zoom  •  Space+Drag: Pan  •  ?: Help'

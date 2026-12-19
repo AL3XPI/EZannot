@@ -76,8 +76,8 @@ class SampleFromPoolDialog(wx.Dialog):
 		btn_pool.Bind(wx.EVT_BUTTON, self._pick_pool)
 		self.txt_pool = wx.TextCtrl(self, value=self.pool_dir)
 		self.txt_pool.Bind(wx.EVT_TEXT, lambda e: (setattr(self, 'pool_dir', self.txt_pool.GetValue().strip()), self._refresh_stats()))
-		row_pool.Add(btn_pool, 0, wx.RIGHT, 8)
-		row_pool.Add(self.txt_pool, 1, wx.EXPAND)
+		row_pool.Add(btn_pool, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		row_pool.Add(self.txt_pool, 1, wx.ALIGN_CENTER_VERTICAL)
 		root.Add(row_pool, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
 
 		self.lbl_stats = wx.StaticText(self, label='')
@@ -366,8 +366,8 @@ class AutoAnnotateDialog(wx.Dialog):
 		btn_model.Bind(wx.EVT_BUTTON, self._pick_model)
 		self.txt_model = wx.TextCtrl(self, value=self.annotator_dir)
 		self.txt_model.Bind(wx.EVT_TEXT, lambda e: setattr(self, 'annotator_dir', self.txt_model.GetValue().strip()))
-		row_model.Add(btn_model, 0, wx.RIGHT, 8)
-		row_model.Add(self.txt_model, 1, wx.EXPAND)
+		row_model.Add(btn_model, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		row_model.Add(self.txt_model, 1, wx.ALIGN_CENTER_VERTICAL)
 		root.Add(row_model, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
 
 		grid = wx.FlexGridSizer(cols=2, hgap=12, vgap=10)
@@ -506,8 +506,8 @@ class LabGymExportDialog(wx.Dialog):
 		btn_out.Bind(wx.EVT_BUTTON, self._pick_out)
 		self.txt_out = wx.TextCtrl(self, value=self.export_dir)
 		self.txt_out.Bind(wx.EVT_TEXT, lambda e: setattr(self, 'export_dir', self.txt_out.GetValue().strip()))
-		row_out.Add(btn_out, 0, wx.RIGHT, 8)
-		row_out.Add(self.txt_out, 1, wx.EXPAND)
+		row_out.Add(btn_out, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		row_out.Add(self.txt_out, 1, wx.ALIGN_CENTER_VERTICAL)
 		root.Add(row_out, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
 
 		self.chk_export_only = wx.CheckBox(self, label='Write annotations.json in Export Folder only (keep raw folder clean)')
@@ -539,10 +539,11 @@ class LabGymExportDialog(wx.Dialog):
 
 		btns = wx.BoxSizer(wx.HORIZONTAL)
 		btns.AddStretchSpacer(1)
-		self.btn_export = wx.Button(self, label='Export & Validate Dataset', size=(200, 38))
+		self.btn_export = wx.Button(self, label='Export && Validate Dataset', size=(210, 36))
 		self.btn_export.Bind(wx.EVT_BUTTON, self._on_export_dataset)
-		btns.Add(self.btn_export, 0, wx.RIGHT, 8)
-		btns.Add(wx.Button(self, wx.ID_CANCEL, label='Close'), 0)
+		btn_close = wx.Button(self, wx.ID_CANCEL, label='Close', size=(90, 36))
+		btns.Add(self.btn_export, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		btns.Add(btn_close, 0, wx.ALIGN_CENTER_VERTICAL)
 		root.Add(btns, 0, wx.EXPAND | wx.ALL, 12)
 		self.SetSizer(root)
 

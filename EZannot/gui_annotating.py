@@ -700,6 +700,8 @@ class PanelLv2_ProjectSetup(wx.Panel):
 
 	def _load_folder_metadata(self, folder: str):
 		self.image_dir = folder
+		if self.txt_img_dir.GetValue().strip() != folder:
+			self.txt_img_dir.ChangeValue(folder)
 		state, info, recovered = ProjectState.load(folder)
 		paths = reconcile_images(state, info, folder)
 		self.lbl_img_info.SetLabel(f'{len(paths)} images')
