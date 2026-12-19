@@ -1,0 +1,170 @@
+import json
+import os
+import cv2
+import numpy as np
+
+from EZannot.project_state import (
+	PROJECT_FILENAME,
+	DRAFT_ANNOTATIONS_FILENAME,
+	STATUS_PENDING,
+	STATUS_AI_SUGGESTED,
+	STATUS_ANNOTATED,
+	STATUS_REVIEW,
+	STATUS_NO_SUBJECT,
+	ImageState,
+	ProjectState,
+	RecentProjectsStore,
+	reconcile_images,
+	discover_sam2_models,
+)
+
+
+def _touch_img(path):
+	img = np.zeros((64, 64, 3), dtype=np.uint8)
+	cv2.imwrite(str(path), img)
+
+
+def test_project_state_save_and_resume_round_trip(tmp_path):
+	for name in ('f1.jpg', 'f2.jpg', 'f3.jpg', 'f4.jpg'):
+		_touch_img(tmp_path / name)
+
+	state = ProjectState(
+		project_name='punch_v1',
+		image_dir=str(tmp_path),
+		export_dir=str(tmp_path / 'export'),
+		pool_dir=str(tmp_path / 'pool'),
+		sam2_model_dir='/fake/sam2/tiny',
+		last_queue=STATUS_REVIEW,
+		last_image='f3.jpg',
+		flywheel_round=2,
+	)
+	state.set_classes_from_names(['punch', 'other_monkey'])
+	state.image_states = {
+		'f1.jpg': ImageState(status=STATUS_ANNOTATED, source='human'),
+		'f2.jpg': ImageState(status=STATUS_AI_SUGGESTED, source='round_2', confidences=[0.91, 0.42]),
+		'f3.jpg': ImageState(status=STATUS_REVIEW, source='human', notes='check tail'),
+		'f4.jpg': ImageState(status=STATUS_NO_SUBJECT, source='human'),
+	}
+	info = {
+		'f1.jpg': {'polygons': [[(1, 1), (20, 1), (20, 20)]], 'class_names': ['punch']},
+		'f2.jpg': {
+			'polygons': [[(2, 2), (12, 2), (12, 12)], [(30, 30), (50, 30), (50, 50)]],
+			'class_names': ['punch', 'other_monkey'],
+			'confidences': [0.91, 0.42],
+		},
+		'f3.jpg': {'polygons': [[(5, 5), (15, 5), (15, 15)]], 'class_names': ['punch']},
+		'f4.jpg': {'polygons': [], 'class_names': []},
+	}
+
+	proj_path, draft_path = state.save(information=info)
+	assert os.path.isfile(proj_path)
+	assert os.path.isfile(draft_path)
+	# Does NOT pollute final annotations.json
+	assert not os.path.exists(tmp_path / 'annotations.json')
+
+	loaded, loaded_info, recovered = ProjectState.load(str(tmp_path))
+	assert recovered is False
+	assert loaded.project_name == 'punch_v1'
+	assert loaded.last_queue == STATUS_REVIEW
+	assert loaded.last_image == 'f3.jpg'
+	assert loaded.flywheel_round == 2
+	assert loaded.class_names == ['punch', 'other_monkey']
+	assert loaded.image_states['f2.jpg'].confidences == [0.91, 0.42]
+	assert loaded.image_states['f3.jpg'].notes == 'check tail'
+	assert loaded.image_states['f4.jpg'].status == STATUS_NO_SUBJECT
+	assert loaded_info['f1.jpg']['class_names'] == ['punch']
+	assert loaded_info['f2.jpg']['confidences'] == [0.91, 0.42]
+
+
+def test_project_state_recovers_from_corrupted_primary_json(tmp_path):
+	_touch_img(tmp_path / 'a.jpg')
+	state = ProjectState(project_name='recover_me', image_dir=str(tmp_path))
+	state.set_classes_from_names(['subject'])
+	state.image_states['a.jpg'] = ImageState(status=STATUS_ANNOTATED)
+	info = {'a.jpg': {'polygons': [[(1, 1), (10, 1), (10, 10)]], 'class_names': ['subject']}}
+
+	# Save twice so .bak exists
+	state.save(information=info)
+	state.project_name = 'recover_me_v2'
+	state.save(information=info)
+
+	# Corrupt primary project JSON
+	(tmp_path / PROJECT_FILENAME).write_text('{corrupt json!!!')
+	(tmp_path / DRAFT_ANNOTATIONS_FILENAME).write_text('{bad')
+
+	loaded, loaded_info, recovered = ProjectState.load(str(tmp_path))
+	assert recovered is True
+	assert loaded.project_name == 'recover_me'
+	assert loaded_info['a.jpg']['class_names'] == ['subject']
+
+
+def test_project_state_seeds_from_legacy_coco_json(tmp_path):
+	_touch_img(tmp_path / 'img1.jpg')
+	_touch_img(tmp_path / 'img2.jpg')
+	_touch_img(tmp_path / 'img3.jpg')
+	coco = {
+		'categories': [{'id': 1, 'name': 'mouse'}],
+		'images': [
+			{'id': 0, 'file_name': 'img1.jpg', 'width': 64, 'height': 64},
+			{'id': 1, 'file_name': 'img2.jpg', 'width': 64, 'height': 64},
+		],
+		'annotations': [
+			{'id': 0, 'image_id': 0, 'category_id': 1, 'segmentation': [[2, 2, 20, 2, 20, 20]]},
+		],
+	}
+	(tmp_path / 'annotations.json').write_text(json.dumps(coco))
+
+	state, info, recovered = ProjectState.load(str(tmp_path))
+	assert recovered is False
+	assert state.class_names == ['mouse']
+	paths = reconcile_images(state, info)
+	assert len(paths) == 3
+	assert state.image_states['img1.jpg'].status == STATUS_ANNOTATED
+	assert state.image_states['img2.jpg'].status == STATUS_NO_SUBJECT
+	assert state.image_states['img3.jpg'].status == STATUS_PENDING
+
+
+def test_reconcile_images_handles_added_and_removed_files(tmp_path):
+	_touch_img(tmp_path / 'stay.jpg')
+	_touch_img(tmp_path / 'new.jpg')
+	state = ProjectState(project_name='sync', image_dir=str(tmp_path))
+	state.image_states['stay.jpg'] = ImageState(status=STATUS_ANNOTATED)
+	state.image_states['gone.jpg'] = ImageState(status=STATUS_REVIEW)
+	info = {'stay.jpg': {'polygons': [[(1, 1), (5, 1), (5, 5)]], 'class_names': ['x']}}
+
+	paths = reconcile_images(state, info)
+	assert [os.path.basename(p) for p in paths] == ['new.jpg', 'stay.jpg']
+	assert 'gone.jpg' not in state.image_states
+	assert state.image_states['new.jpg'].status == STATUS_PENDING
+	assert state.image_states['stay.jpg'].status == STATUS_ANNOTATED
+
+
+def test_recent_projects_store_isolated(tmp_path, monkeypatch):
+	monkeypatch.setenv('EZANNOT_CONFIG_DIR', str(tmp_path / 'cfg'))
+	store = RecentProjectsStore()
+	assert store.recent_projects == []
+
+	s1 = ProjectState(project_name='proj1', image_dir=str(tmp_path / 'p1'), sam2_model_dir='/models/tiny')
+	s1.image_states['a.jpg'] = ImageState(status=STATUS_ANNOTATED)
+	store.record_project(s1, total_images=10)
+
+	store2 = RecentProjectsStore()
+	assert len(store2.recent_projects) == 1
+	assert store2.recent_projects[0]['project_name'] == 'proj1'
+	assert store2.recent_projects[0]['annotated'] == 1
+	assert store2.default_sam2_model_dir == '/models/tiny'
+
+	store2.remove_project(str(tmp_path / 'p1'))
+	assert store2.recent_projects == []
+
+
+def test_discover_sam2_models_finds_pt_and_yaml(tmp_path):
+	model_dir = tmp_path / 'tiny_test'
+	model_dir.mkdir()
+	(model_dir / 'sam2.1_hiera_tiny.pt').write_bytes(b'fake')
+	(model_dir / 'sam2.1_hiera_t.yaml').write_text('model: {}')
+	found = discover_sam2_models(extra_dirs=[str(tmp_path)])
+	matching = [f for f in found if os.path.realpath(f[1]) == os.path.realpath(str(model_dir))]
+	assert len(matching) == 1
+	assert matching[0][2].endswith('sam2.1_hiera_tiny.pt')
+	assert matching[0][3].endswith('sam2.1_hiera_t.yaml')

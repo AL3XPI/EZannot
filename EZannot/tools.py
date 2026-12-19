@@ -2,6 +2,7 @@ import os
 import cv2
 import json
 import random
+import shutil
 import itertools
 import numpy as np
 from pycocotools import mask as mk
@@ -10,51 +11,125 @@ from scipy.ndimage import rotate
 from PIL import Image
 
 
+def compute_device(prefer_mps=True):
+	"""Return best available PyTorch device ('cuda', 'mps', or 'cpu')."""
+	import torch
+	if torch.cuda.is_available():
+		return 'cuda'
+	if prefer_mps and hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+		return 'mps'
+	return 'cpu'
+
+
+def normalize_open_polygon(polygon):
+	"""Return integer (x, y) tuples with any redundant duplicate closing vertex removed."""
+	pts = [(int(round(p[0])), int(round(p[1]))) for p in polygon]
+	if len(pts) >= 2 and pts[0] == pts[-1]:
+		pts = pts[:-1]
+	return pts
+
+
+def point_in_polygon(x, y, polygon):
+	"""Return True if point (x, y) lies inside or on the boundary of polygon."""
+	pts = normalize_open_polygon(polygon)
+	if len(pts) < 3:
+		return False
+	contour = np.asarray(pts, dtype=np.float32)
+	return cv2.pointPolygonTest(contour, (float(x), float(y)), False) >= 0
+
 
 def read_annotation(annotation_path,color_map={}):
 
 	annotation_files=[]
 	information={}
-	classnames=list(color_map.keys())
-	if len(classnames)>0:
-		read_classnames=False
-	else:
-		read_classnames=True
-	for i in os.listdir(annotation_path):
-		if i.endswith('.json'):
+	fallback_classnames=list(color_map.keys())
+	read_classnames=len(fallback_classnames)==0
+
+	if not annotation_path or not os.path.isdir(annotation_path):
+		return information
+
+	for i in sorted(os.listdir(annotation_path)):
+		if i.endswith('.json') and not i.startswith('.'):
 			annotation_files.append(os.path.join(annotation_path,i))
-	if len(annotation_files)>0:
-		for annotation_file in annotation_files:
-			if os.path.exists(annotation_file):
-				annotation=json.load(open(annotation_file))
-				for i in annotation['images']:
-					information[i['file_name']]={'polygons':[],'class_names':[]}
-				if read_classnames:
-					for i in annotation['categories']:
-						if i['id']>0:
-							classname=i['name']
-							if classname not in classnames:
-								classnames.append(classname)
-				for i in annotation['annotations']:
-					image_name=annotation['images'][int(i['image_id'])]['file_name']
-					classname=classnames[min(int(i['category_id'])-1,len(classnames)-1)]
-					information[image_name]['polygons'].append([(i['segmentation'][0][x],i['segmentation'][0][x+1]) for x in range(0,len(i['segmentation'][0])-1,2)])
-					information[image_name]['class_names'].append(classname)
+
+	for annotation_file in annotation_files:
+		if not os.path.exists(annotation_file):
+			continue
+		try:
+			with open(annotation_file,'r') as f:
+				annotation=json.load(f)
+		except (json.JSONDecodeError,OSError):
+			continue
+		if not isinstance(annotation,dict):
+			continue
+		images=annotation.get('images')
+		annotations=annotation.get('annotations')
+		categories=annotation.get('categories')
+		if not isinstance(images,list) or not isinstance(annotations,list) or not isinstance(categories,list):
+			continue
+
+		id_to_filename={}
+		for img in images:
+			if not isinstance(img,dict) or 'file_name' not in img or 'id' not in img:
+				continue
+			fname=os.path.basename(str(img['file_name']))
+			id_to_filename[img['id']]=fname
+			if fname not in information:
+				information[fname]={'polygons':[],'class_names':[]}
+
+		cat_id_to_name={}
+		for cat in categories:
+			if not isinstance(cat,dict):
+				continue
+			cid=cat.get('id',0)
+			cname=cat.get('name')
+			if cid is not None and cid>0 and cname is not None:
+				cat_id_to_name[cid]=str(cname)
+				if read_classnames and str(cname) not in fallback_classnames:
+					fallback_classnames.append(str(cname))
+
+		for ann in annotations:
+			if not isinstance(ann,dict):
+				continue
+			image_name=id_to_filename.get(ann.get('image_id'))
+			if image_name is None:
+				continue
+			seg_list=ann.get('segmentation')
+			if not isinstance(seg_list,list) or not seg_list:
+				continue
+			raw_seg=seg_list[0]
+			if not isinstance(raw_seg,list) or len(raw_seg)<6:
+				continue
+			poly=normalize_open_polygon([(raw_seg[x],raw_seg[x+1]) for x in range(0,len(raw_seg)-1,2)])
+			if len(poly)<3:
+				continue
+			cat_id=ann.get('category_id')
+			classname=cat_id_to_name.get(cat_id)
+			if classname is None and fallback_classnames:
+				try:
+					idx=max(0,min(int(cat_id)-1,len(fallback_classnames)-1))
+					classname=fallback_classnames[idx]
+				except (TypeError,ValueError):
+					continue
+			if classname is None:
+				continue
+			information[image_name]['polygons'].append(poly)
+			information[image_name]['class_names'].append(classname)
 
 	return information
 
 
-def mask_to_polygon(mask):
+def mask_to_polygon(mask,epsilon_ratio=0.005):
 
 	contours,_=cv2.findContours(mask.astype(np.uint8),cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
 	if not contours:
 		return []
 
 	max_contour=max(contours,key=cv2.contourArea)
-	epsilon=0.005*cv2.arcLength(max_contour,True)
+	epsilon=float(epsilon_ratio)*cv2.arcLength(max_contour,True)
 	approx=cv2.approxPolyDP(max_contour,epsilon,True)
 
-	return [tuple(point[0]) for point in approx]
+	return [(int(point[0][0]),int(point[0][1])) for point in approx]
 
 
 def compute_area(polygon):
@@ -540,6 +615,440 @@ def resize_annotation(path_to_images,out_path,scale=0.5):
 				json.dump(coco,f)
 
 		print('Annotation resizing completed.')
+
+
+def _build_aug_method_list(aug_methods):
+	"""Expand human-readable augmentation selections into EZannot suffix tokens."""
+	aug_methods=list(aug_methods or [])
+	if not aug_methods:
+		return ['']
+
+	remove=[]
+	all_methods=['','_rot1','_rot2','_rot3','_rot4','_rot5','_rot6','_blur']
+	options=['_rot7','_flph','_flpv','_brih','_bril','_exph','_expl']
+	for r in range(1,len(options)+1):
+		all_methods.extend([''.join(c) for c in itertools.combinations(options,r)])
+
+	for i in all_methods:
+		if 'random rotation' not in aug_methods and 'rot' in i:
+			remove.append(i)
+		if 'horizontal flipping' not in aug_methods and 'flph' in i:
+			remove.append(i)
+		if 'vertical flipping' not in aug_methods and 'flpv' in i:
+			remove.append(i)
+		if 'random brightening' not in aug_methods and ('brih' in i or 'exph' in i):
+			remove.append(i)
+		if 'random dimming' not in aug_methods and ('bril' in i or 'expl' in i):
+			remove.append(i)
+		if 'random blurring' not in aug_methods and 'blur' in i:
+			remove.append(i)
+
+	methods=sorted(list(set(all_methods)-set(remove)))
+	return methods if methods else ['']
+
+
+def _atomic_dump_json(path,payload,backup=True):
+	"""Atomically write JSON with fsync and optional .bak copy of previous file."""
+	parent=os.path.dirname(os.path.abspath(path))
+	os.makedirs(parent,exist_ok=True)
+	if backup and os.path.isfile(path):
+		shutil.copy2(path,path+'.bak')
+	tmp_path=path+'.tmp'
+	with open(tmp_path,'w') as f:
+		json.dump(payload,f)
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(tmp_path,path)
+
+
+def export_coco_dataset(
+	image_dir,
+	information,
+	out_dir,
+	color_map,
+	aug_methods=None,
+	include_images=None,
+	write_source_json=False,
+	copy_images=True,
+	progress_callback=None,
+):
+	"""Clean, atomic COCO instance-segmentation export compatible with LabGym Detectors.
+
+	When include_images is provided, ONLY those image basenames are exported (e.g. verified
+	Annotated + No Subject frames), preventing accidental leakage of Pending or unverified AI
+	predictions into training sets.
+	"""
+	os.makedirs(out_dir,exist_ok=True)
+	aug_list=_build_aug_method_list(aug_methods)
+	classnames=sorted(list(color_map.keys()))
+
+	# Include any class names present in exported information even if color_map is partial.
+	if include_images is not None:
+		target_names=sorted(set(include_images))
+	else:
+		target_names=sorted(list(information.keys()))
+
+	for name in target_names:
+		rec=information.get(name,{})
+		for cname in rec.get('class_names',[]):
+			if cname not in classnames:
+				classnames.append(cname)
+	classnames.sort()
+	cat_name_to_id={cname:idx+1 for idx,cname in enumerate(classnames)}
+
+	def make_coco_shell():
+		return {
+			'info':{
+				'year':'',
+				'version':'1',
+				'description':'EZannot annotations',
+				'contributor':'',
+				'url':'https://github.com/yujiahu415/EZannot',
+				'date_created':'',
+			},
+			'licenses':[],
+			'categories':[
+				{'id':cat_name_to_id[c],'name':c,'supercategory':'none'}
+				for c in classnames
+			],
+			'images':[],
+			'annotations':[],
+		}
+
+	coco_aug=make_coco_shell()
+	coco_src=make_coco_shell() if write_source_json else None
+	image_id=0
+	src_image_id=0
+	annotation_id=0
+	src_annotation_id=0
+	empty_images=0
+	warnings=[]
+
+	same_dir=os.path.realpath(image_dir)==os.path.realpath(out_dir)
+	total=len(target_names)
+	if progress_callback:
+		progress_callback(0,total,'')
+
+	for idx,image_name in enumerate(target_names,start=1):
+		src_path=os.path.join(image_dir,image_name)
+		if not os.path.isfile(src_path):
+			warnings.append(f'Missing image file skipped: {image_name}')
+			if progress_callback:
+				progress_callback(idx,total,image_name)
+			continue
+
+		rec=information.get(image_name,{'polygons':[],'class_names':[]})
+		raw_polygons=rec.get('polygons',[])
+		raw_classes=rec.get('class_names',[])
+		clean_pairs=[]
+		for poly,cname in zip(raw_polygons,raw_classes):
+			pts=normalize_open_polygon(poly)
+			if len(pts)<3:
+				warnings.append(f'Skipped degenerate polygon (<3 pts) in {image_name}')
+				continue
+			if compute_area(pts)<=0:
+				warnings.append(f'Skipped zero-area polygon in {image_name}')
+				continue
+			if cname not in cat_name_to_id:
+				continue
+			clean_pairs.append((pts,cname))
+
+		if not clean_pairs:
+			empty_images+=1
+
+		src_img=cv2.imread(src_path)
+		if src_img is None:
+			warnings.append(f'Unreadable image skipped: {image_name}')
+			if progress_callback:
+				progress_callback(idx,total,image_name)
+			continue
+		image_height,image_width=src_img.shape[:2]
+		stem,ext=os.path.splitext(image_name)
+
+		if coco_src is not None:
+			coco_src['images'].append({
+				'id':src_image_id,
+				'width':image_width,
+				'height':image_height,
+				'file_name':image_name,
+			})
+			for pts,cname in clean_pairs:
+				flat=[int(v) for p in pts for v in p]
+				coco_src['annotations'].append({
+					'id':src_annotation_id,
+					'image_id':src_image_id,
+					'category_id':cat_name_to_id[cname],
+					'segmentation':[flat],
+					'area':float(compute_area(pts)),
+					'bbox':compute_bbox(pts),
+					'iscrowd':0,
+				})
+				src_annotation_id+=1
+			src_image_id+=1
+
+		for m in aug_list:
+			img=src_img.copy() if m!='' else src_img
+			angle=None
+			code=None
+			beta=None
+			expo=None
+			blur=None
+
+			if 'rot1' in m:
+				angle=np.random.uniform(5,45)
+			elif 'rot2' in m:
+				angle=np.random.uniform(45,85)
+			elif 'rot3' in m:
+				angle=90.0
+			elif 'rot4' in m:
+				angle=np.random.uniform(95,135)
+			elif 'rot5' in m:
+				angle=np.random.uniform(135,175)
+			elif 'rot6' in m:
+				angle=180.0
+			elif 'rot7' in m:
+				angle=np.random.uniform(5,175)
+
+			if 'flphflpv' in m:
+				code=-1
+			elif 'flph' in m:
+				code=1
+			elif 'flpv' in m:
+				code=0
+
+			if 'brihbril' in m:
+				beta=np.random.uniform(0.6,1.6)
+			elif 'brih' in m:
+				beta=np.random.uniform(1.1,1.6)
+			elif 'bril' in m:
+				beta=np.random.uniform(0.6,0.9)
+
+			if 'exphexpl' in m:
+				expo=np.random.uniform(-25,25)
+			elif 'exph' in m:
+				expo=np.random.uniform(10,25)
+			elif 'expl' in m:
+				expo=np.random.uniform(-25,-10)
+
+			if 'blur' in m:
+				blur=random.choice([1,3,5])
+
+			if code is not None:
+				img=cv2.flip(img,code)
+			if beta is not None:
+				img=np.uint8(np.clip(img.astype('float')*beta,0,255))
+			if expo is not None:
+				img=np.uint8(np.clip(img.astype('float')+expo,0,255))
+			if angle is not None:
+				img=rotate(img,angle,reshape=False,prefilter=False)
+			if blur is not None:
+				img=cv2.GaussianBlur(img,(blur,blur),0)
+
+			out_name=f'{stem}{m}{ext}'
+			out_img_path=os.path.join(out_dir,out_name)
+			if copy_images:
+				if m=='' and same_dir:
+					pass
+				elif m=='':
+					shutil.copy2(src_path,out_img_path)
+				else:
+					cv2.imwrite(out_img_path,img)
+
+			coco_aug['images'].append({
+				'id':image_id,
+				'width':img.shape[1],
+				'height':img.shape[0],
+				'file_name':out_name,
+			})
+
+			for pts,cname in clean_pairs:
+				transformed=[]
+				for x,y in pts:
+					if code==1:
+						x=image_width-x
+					elif code==0:
+						y=image_height-y
+					elif code==-1:
+						x=image_width-x
+						y=image_height-y
+					if angle is not None:
+						x,y=rotate_point(x,y,image_width/2,image_height/2,angle,image_width,image_height)
+					x=max(0,min(image_width-1,int(x)))
+					y=max(0,min(image_height-1,int(y)))
+					transformed.append((x,y))
+
+				area=float(compute_area(transformed))
+				if area<=0:
+					continue
+				bbox=compute_bbox(transformed)
+				flat=[int(v) for p in transformed for v in p]
+				coco_aug['annotations'].append({
+					'id':annotation_id,
+					'image_id':image_id,
+					'category_id':cat_name_to_id[cname],
+					'segmentation':[flat],
+					'area':area,
+					'bbox':bbox,
+					'iscrowd':0,
+				})
+				annotation_id+=1
+
+			image_id+=1
+
+		if progress_callback:
+			progress_callback(idx,total,image_name)
+
+	out_json=os.path.join(out_dir,'annotations.json')
+	_atomic_dump_json(out_json,coco_aug,backup=True)
+
+	src_json=None
+	if coco_src is not None and not same_dir:
+		src_json=os.path.join(image_dir,'annotations.json')
+		_atomic_dump_json(src_json,coco_src,backup=True)
+
+	return {
+		'json_path':out_json,
+		'source_json_path':src_json,
+		'images_written':len(coco_aug['images']),
+		'annotations_written':len(coco_aug['annotations']),
+		'empty_images':empty_images,
+		'categories':classnames,
+		'warnings':warnings,
+	}
+
+
+_IMAGE_SAMPLER_EXTS=frozenset({'.jpg','.jpeg','.png','.tif','.tiff','.bmp'})
+
+
+def _sampler_is_valid_image_filename(filename):
+
+	return os.path.splitext(filename)[1].lower() in _IMAGE_SAMPLER_EXTS
+
+
+def _sampler_pool_entries(image_pool_dir):
+
+	entries=[]
+	if not image_pool_dir or not os.path.isdir(image_pool_dir):
+		return entries
+	for name in sorted(os.listdir(image_pool_dir)):
+		if name.startswith('.'):
+			continue
+		path=os.path.join(image_pool_dir,name)
+		if os.path.isfile(path) and _sampler_is_valid_image_filename(name):
+			entries.append((name,path))
+	return entries
+
+
+def _sampler_used_basenames_lower(dataset_dir):
+
+	used=set()
+	if not dataset_dir or not os.path.isdir(dataset_dir):
+		return used
+	ann_path=os.path.join(dataset_dir,'annotations.json')
+	if not os.path.isfile(ann_path):
+		return used
+	try:
+		with open(ann_path) as f:
+			data=json.load(f)
+	except (json.JSONDecodeError,OSError):
+		return used
+	for img in data.get('images',[]) or []:
+		fn=img.get('file_name')
+		if fn:
+			used.add(os.path.basename(str(fn)).lower())
+	return used
+
+
+def _sampler_disk_image_basenames_lower(dataset_dir):
+
+	on_disk=set()
+	if not dataset_dir or not os.path.isdir(dataset_dir):
+		return on_disk
+	for name in os.listdir(dataset_dir):
+		if name.startswith('.'):
+			continue
+		path=os.path.join(dataset_dir,name)
+		if os.path.isfile(path) and _sampler_is_valid_image_filename(name):
+			on_disk.add(os.path.basename(name).lower())
+	return on_disk
+
+
+def _sampler_all_used_basenames_lower(dataset_dir):
+
+	return _sampler_used_basenames_lower(dataset_dir)|_sampler_disk_image_basenames_lower(dataset_dir)
+
+
+def _sampler_dataset_image_count(dataset_dir):
+
+	return len(_sampler_all_used_basenames_lower(dataset_dir))
+
+
+def _sampler_eligible_entries(image_pool_dir,dataset_dir):
+
+	used=_sampler_all_used_basenames_lower(dataset_dir)
+	out=[]
+	for name,path in _sampler_pool_entries(image_pool_dir):
+		if os.path.basename(name).lower() not in used:
+			out.append((name,path))
+	return out
+
+
+def image_sampler_directory_stats(image_pool_dir,dataset_dir):
+
+	"""Counts for Image Sampler UI: pool size, distinct used basenames (annotations ∪ on-disk), eligible."""
+
+	pool=_sampler_pool_entries(image_pool_dir)
+	eligible=_sampler_eligible_entries(image_pool_dir,dataset_dir)
+	return {
+		'pool_count':len(pool),
+		'dataset_image_count':_sampler_dataset_image_count(dataset_dir),
+		'eligible_count':len(eligible),
+	}
+
+
+def sample_from_pool(image_pool_dir,dataset_dir,n_samples,seed=42,progress_callback=None):
+
+	"""Non-destructively sample N new images from an image pool into a dataset folder."""
+
+	eligible=_sampler_eligible_entries(image_pool_dir,dataset_dir)
+	available=len(eligible)
+	warning=None
+	if n_samples>available and available>0:
+		warning='Requested {} images but only {} eligible; all {} will be copied.'.format(n_samples,available,available)
+	elif n_samples>0 and available==0:
+		warning='No eligible images in pool (all may already appear in the dataset folder or annotations).'
+
+	k=min(max(n_samples,0),available)
+	rng=random.Random(seed)
+	if k==0:
+		sampled=[]
+	else:
+		sampled=rng.sample(eligible,k)
+
+	total=len(sampled)
+	if progress_callback is not None:
+		progress_callback(0,total,'')
+
+	copied=0
+	copied_names=[]
+	os.makedirs(dataset_dir,exist_ok=True)
+	for i,(name,src) in enumerate(sampled,1):
+		dst=os.path.join(dataset_dir,name)
+		if not os.path.exists(dst):
+			shutil.copy2(src,dst)
+			copied+=1
+			copied_names.append(name)
+		if progress_callback is not None:
+			progress_callback(i,total,name)
+
+	return {
+		'copied':copied,
+		'copied_names':copied_names,
+		'requested':n_samples,
+		'available':available,
+		'warning':warning,
+	}
+
 
 
 
