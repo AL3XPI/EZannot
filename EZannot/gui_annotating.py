@@ -1047,8 +1047,105 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		self._refresh_sidebar_classes()
 
 	def _build_flywheel_buttons(self, parent, sizer):
-		"""Hook overridden/populated by Branch 3 active-learning flywheel."""
-		pass
+		self.btn_sample = wx.Button(parent, label='+ Sample', size=(82, 30))
+		self.btn_sample.Bind(wx.EVT_BUTTON, self.on_sample_click)
+		wx.Button.SetToolTip(self.btn_sample, 'Sample more unlabeled frames from your pool folder into Pending.')
+
+		self.btn_train = wx.Button(parent, label='Train', size=(64, 30))
+		self.btn_train.Bind(wx.EVT_BUTTON, self.on_train_click)
+		wx.Button.SetToolTip(self.btn_train, 'Quick-train a new Annotator round on verified frames (non-blocking).')
+
+		self.btn_auto_label = wx.Button(parent, label='Auto-Label', size=(92, 30))
+		self.btn_auto_label.Bind(wx.EVT_BUTTON, self.on_auto_annotate_click)
+		wx.Button.SetToolTip(self.btn_auto_label, 'Run trained Annotator on Pending frames into AI-Suggested.')
+
+		sizer.Add(self.btn_sample, 0, wx.RIGHT, 4)
+		sizer.Add(self.btn_train, 0, wx.RIGHT, 4)
+		sizer.Add(self.btn_auto_label, 0, wx.RIGHT, 4)
+
+	def on_sample_click(self, event):
+		from .gui_flywheel import SampleFromPoolDialog
+		dlg = SampleFromPoolDialog(self, self.project_state)
+		if dlg.ShowModal() == wx.ID_OK and dlg.copied_count > 0:
+			self.image_paths = reconcile_images(self.project_state, self.information, self.project_state.image_dir)
+			self.mark_dirty()
+			self.save_now()
+			self.select_queue(STATUS_PENDING)
+		dlg.Destroy()
+		self.canvas.SetFocus()
+
+	def on_train_click(self, event):
+		from .gui_flywheel import QuickTrainDialog
+		self.save_now()
+		dlg = QuickTrainDialog(self, self.project_state, self.information, self.image_paths)
+		if dlg.ShowModal() == wx.ID_OK:
+			self.save_now()
+			launch_auto = dlg.launch_auto_annotate
+			dlg.Destroy()
+			if launch_auto:
+				self.on_auto_annotate_click(None)
+		else:
+			dlg.Destroy()
+		self.canvas.SetFocus()
+
+	def on_auto_annotate_click(self, event):
+		from .gui_flywheel import AutoAnnotateDialog
+		pending = [p for p in self.image_paths if self._status_of(os.path.basename(p)) == STATUS_PENDING]
+		if not pending:
+			wx.MessageBox('No Pending images left to Auto-Label.', 'Info', wx.OK | wx.ICON_INFORMATION)
+			self.canvas.SetFocus()
+			return
+		dlg = AutoAnnotateDialog(self, self.project_state, pending)
+		if dlg.ShowModal() == wx.ID_OK and dlg.results:
+			sort_mode = dlg.selected_sort_mode
+			results = dlg.results
+			dlg.Destroy()
+			self.apply_auto_annotate_results(results, sort_mode=sort_mode)
+		else:
+			dlg.Destroy()
+		self.canvas.SetFocus()
+
+	def apply_auto_annotate_results(self, results: dict, sort_mode: str = SORT_LOW_CONF) -> None:
+		if not results:
+			return
+		images_before, images_after = {}, {}
+		states_before, states_after = {}, {}
+		for img_name, pred in results.items():
+			images_before[img_name] = snapshot_image_payload(self.information, img_name)
+			states_before[img_name] = self.project_state.ensure_image_state(img_name).to_dict()
+
+			polys = pred.get('polygons', [])
+			cls_names = pred.get('class_names', [])
+			confs = [float(c) for c in pred.get('confidences', [])]
+			self.information[img_name] = {
+				'polygons': polys,
+				'class_names': cls_names,
+				'confidences': confs,
+			}
+			st = self.project_state.ensure_image_state(img_name)
+			st.status = STATUS_AI_SUGGESTED
+			st.source = f'round_{self.project_state.flywheel_round}' if self.project_state.flywheel_round > 0 else 'annotator'
+			st.confidences = confs
+
+			images_after[img_name] = snapshot_image_payload(self.information, img_name)
+			states_after[img_name] = st.to_dict()
+
+		self.history.push(HistoryAction(
+			action_type='auto_annotate',
+			label=f'Auto-Label ({len(results)} frames)',
+			images_before=images_before,
+			images_after=images_after,
+			states_before=states_before,
+			states_after=states_after,
+		))
+		self.sort_mode = sort_mode
+		for i, (k, _) in enumerate(SORT_CHOICES):
+			if k == sort_mode:
+				self.sort_choice.SetSelection(i)
+				break
+		self.save_now()
+		self.select_queue(STATUS_AI_SUGGESTED)
+		self.flash(f'Auto-labeled {len(results)} frames. Press A to accept or edit directly!')
 
 	# --- Helpers ---
 
@@ -1936,31 +2033,13 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		self.canvas.SetFocus()
 
 	def on_export_click(self, event):
-		"""Basic verified export; upgraded to full LabGymExportDialog in Branch 3."""
+		from .gui_flywheel import LabGymExportDialog
 		self.save_now()
-		out_dir = self.project_state.export_dir or (self.project_state.image_dir + '_export')
-		verified = [
-			os.path.basename(p) for p in self.image_paths
-			if self._status_of(os.path.basename(p)) in (STATUS_ANNOTATED, STATUS_NO_SUBJECT)
-		]
-		if not verified:
-			wx.MessageBox('No verified Annotated or No Subject images to export yet.', 'Nothing to Export', wx.OK | wx.ICON_INFORMATION)
-			return
-		summary = export_coco_dataset(
-			self.project_state.image_dir,
-			self.information,
-			out_dir,
-			self.project_state.color_map,
-			aug_methods=self.project_state.aug_methods,
-			include_images=verified,
-			write_source_json=not self.project_state.export_only_to_export_folder,
-		)
-		wx.MessageBox(
-			f'Exported {summary["images_written"]} image(s) and {summary["annotations_written"]} annotation(s)\n'
-			f'({summary["empty_images"]} No Subject) to:\n{out_dir}',
-			'Export Complete',
-			wx.OK | wx.ICON_INFORMATION,
-		)
+		dlg = LabGymExportDialog(self, self.project_state, self.information, self.image_paths)
+		dlg.ShowModal()
+		dlg.Destroy()
+		self.save_now()
+		self.canvas.SetFocus()
 
 
 class PanelLv2_ImageSampler(wx.Panel):

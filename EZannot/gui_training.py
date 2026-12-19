@@ -3,10 +3,11 @@ import cv2
 import wx
 import json
 import shutil
+import threading
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from .annotator import Annotator
+from .annotator import Annotator, TrainingCancelledError
 from .gui_main import open_or_select_page
 
 
@@ -232,8 +233,57 @@ class PanelLv2_TrainAnnotators(wx.Panel):
 				dialog.Destroy()
 
 			if do_nothing is False:
-				AT=Annotator()
-				AT.train(self.path_to_annotation,self.path_to_trainingimages,self.path_to_annotator,self.iteration_num,self.inference_size,self.num_rois,black_background=self.black_background)
+				stop_event=threading.Event()
+				prog=wx.ProgressDialog(
+					'Training Annotator',
+					'Starting training…',
+					maximum=max(1,int(self.iteration_num)),
+					parent=self,
+					style=wx.PD_CAN_ABORT|wx.PD_ELAPSED_TIME|wx.PD_APP_MODAL,
+				)
+				result_box={'error':None,'done':False}
+
+				def _on_step(it,mx,loss):
+					loss_s=f' | loss={loss:.4f}' if isinstance(loss,(int,float)) else ''
+					def _ui():
+						if result_box['done']:
+							return
+						cont,_=prog.Update(min(it,mx),f'Iteration {it}/{mx}{loss_s}')
+						if not cont:
+							stop_event.set()
+					wx.CallAfter(_ui)
+
+				def _worker():
+					try:
+						AT=Annotator()
+						AT.train(
+							self.path_to_annotation,
+							self.path_to_trainingimages,
+							self.path_to_annotator,
+							self.iteration_num,
+							self.inference_size,
+							self.num_rois,
+							black_background=self.black_background,
+							progress_callback=_on_step,
+							stop_event=stop_event,
+						)
+					except Exception as exc:
+						result_box['error']=exc
+					finally:
+						result_box['done']=True
+						wx.CallAfter(_finish)
+
+				def _finish():
+					prog.Destroy()
+					err=result_box['error']
+					if isinstance(err,TrainingCancelledError):
+						wx.MessageBox('Training cancelled.','Cancelled',wx.OK|wx.ICON_INFORMATION)
+					elif err is not None:
+						wx.MessageBox(f'Training failed:\n{err}','Error',wx.OK|wx.ICON_ERROR)
+					else:
+						wx.MessageBox(f'Annotator saved to:\n{self.path_to_annotator}','Training Complete',wx.OK|wx.ICON_INFORMATION)
+
+				threading.Thread(target=_worker,daemon=True).start()
 
 
 

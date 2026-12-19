@@ -1,4 +1,6 @@
 import os
+import sys
+import shutil
 import cv2
 import json
 import torch
@@ -15,9 +17,84 @@ from EZannot.detectron2.config import get_cfg
 from EZannot.detectron2.data import MetadataCatalog,DatasetCatalog,build_detection_test_loader
 from EZannot.detectron2.data.datasets import register_coco_instances
 from EZannot.detectron2.engine import DefaultTrainer,DefaultPredictor
+from EZannot.detectron2.engine.train_loop import HookBase
 from EZannot.detectron2.utils.visualizer import Visualizer
 from EZannot.detectron2.evaluation import COCOEvaluator,inference_on_dataset
 from EZannot.detectron2.modeling import build_model
+from .tools import compute_device,mask_to_polygon
+
+
+class TrainingCancelledError(Exception):
+	"""Raised when the user cancels a running Annotator training job."""
+	pass
+
+
+class _ProgressHook(HookBase):
+	"""Detectron2 hook reporting iteration/loss progress and checking cancellation."""
+
+	def __init__(self, max_iter, progress_callback=None, stop_event=None):
+		super().__init__()
+		self.max_iter = int(max_iter)
+		self.progress_callback = progress_callback
+		self.stop_event = stop_event
+		self.last_loss = None
+
+	def after_step(self):
+		if self.stop_event is not None and self.stop_event.is_set():
+			raise TrainingCancelledError('Training cancelled by user.')
+		step = int(self.trainer.iter) + 1
+		loss = None
+		try:
+			latest = self.trainer.storage.latest()
+			if 'total_loss' in latest:
+				val = latest['total_loss']
+				loss = float(val[0] if isinstance(val, (tuple, list)) else val)
+				self.last_loss = loss
+		except Exception:
+			pass
+		if self.progress_callback is not None:
+			self.progress_callback(step, self.max_iter, loss)
+
+
+def export_as_labgym_detector(annotator_dir, output_dir):
+	"""Export a trained EZannot Annotator into LabGym's Detector folder format.
+
+	Translates model_parameters.txt keys:
+	  object_names   -> animal_names
+	  object_mapping -> animal_mapping
+	and copies model_final.pth + config.yaml.
+	"""
+	model_file = os.path.join(annotator_dir, 'model_final.pth')
+	cfg_file = os.path.join(annotator_dir, 'config.yaml')
+	params_file = os.path.join(annotator_dir, 'model_parameters.txt')
+	for req in (model_file, cfg_file, params_file):
+		if not os.path.isfile(req):
+			raise FileNotFoundError(f'Missing required Annotator file: {req}')
+
+	with open(params_file, 'r') as f:
+		raw_params = json.loads(f.read())
+
+	animal_names = list(raw_params.get('object_names') or raw_params.get('animal_names') or [])
+	raw_mapping = raw_params.get('object_mapping') or raw_params.get('animal_mapping') or {}
+	animal_mapping = {str(k): str(v) for k, v in raw_mapping.items()}
+	labgym_params = {
+		'animal_names': animal_names,
+		'animal_mapping': animal_mapping,
+		'inferencing_framesize': int(raw_params.get('inferencing_framesize', 640)),
+	}
+
+	os.makedirs(output_dir, exist_ok=True)
+	shutil.copy2(model_file, os.path.join(output_dir, 'model_final.pth'))
+	shutil.copy2(cfg_file, os.path.join(output_dir, 'config.yaml'))
+	out_params = os.path.join(output_dir, 'model_parameters.txt')
+	with open(out_params, 'w') as f:
+		f.write(json.dumps(labgym_params))
+
+	return {
+		'output_dir': output_dir,
+		'animal_names': animal_names,
+		'inferencing_framesize': labgym_params['inferencing_framesize'],
+	}
 
 
 
@@ -25,14 +102,14 @@ class Annotator():
 
 	def __init__(self):
 
-		self.device='cuda' if torch.cuda.is_available() else 'cpu' # whether the GPU is available, if so, use GPU
+		self.device=compute_device(prefer_mps=False) # cuda or cpu (avoid Detectron2 MPS op issues)
 		self.object_mapping=None # the object categories and names in an Annotator
 		self.inferencing_framesize=None
 		self.black_background=None
 		self.current_annotator=None # the current Annotator used for inference
 
 
-	def train(self,path_to_annotation,path_to_trainingimages,path_to_annotator,iteration_num,inference_size,num_rois,black_background=0):
+	def train(self,path_to_annotation,path_to_trainingimages,path_to_annotator,iteration_num,inference_size,num_rois,black_background=0,progress_callback=None,stop_event=None):
 
 		# path_to_annotation: the path to the .json file that stores the annotations in coco format
 		# path_to_trainingimages: the folder that stores all the training images
@@ -68,7 +145,7 @@ class Annotator():
 		cfg.OUTPUT_DIR=path_to_annotator
 		cfg.DATASETS.TRAIN=('EZannot_annotator_train',)
 		cfg.DATASETS.TEST=()
-		cfg.DATALOADER.NUM_WORKERS=4
+		cfg.DATALOADER.NUM_WORKERS=0 if (self.device=='cpu' or sys.platform=='darwin') else 4
 		cfg.MODEL.WEIGHTS=model_zoo.get_checkpoint_url('COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml')
 		cfg.MODEL.ROI_HEADS.BATCH_SIZE_PER_IMAGE=num_rois
 		cfg.MODEL.ROI_HEADS.NUM_CLASSES=int(len(classnames))
@@ -85,9 +162,12 @@ class Annotator():
 		cfg.INPUT.MAX_SIZE_TEST=int(inference_size)
 		cfg.INPUT.MIN_SIZE_TRAIN=(int(inference_size),)
 		cfg.INPUT.MAX_SIZE_TRAIN=int(inference_size)
-		os.makedirs(cfg.OUTPUT_DIR)
+		os.makedirs(cfg.OUTPUT_DIR,exist_ok=True)
 
 		trainer=DefaultTrainer(cfg)
+		progress_hook=_ProgressHook(int(iteration_num),progress_callback=progress_callback,stop_event=stop_event)
+		if progress_callback is not None or stop_event is not None:
+			trainer.register_hooks([progress_hook])
 		trainer.resume_or_load(False)
 		trainer.train()
 
@@ -115,6 +195,7 @@ class Annotator():
 			f.write(cfg.dump())
 
 		print('Annotator training completed!')
+		return {'output_dir':cfg.OUTPUT_DIR,'final_loss':progress_hook.last_loss,'iterations':int(iteration_num),'device':self.device}
 
 
 	def test(self,path_to_annotation,path_to_testingimages,path_to_annotator,output_path):
@@ -215,6 +296,103 @@ class Annotator():
 			outputs=self.current_annotator(inputs)
 
 		return outputs
+
+
+	def predict_image_with_scores(
+		self,
+		image_bgr,
+		object_kinds=None,
+		detection_threshold=None,
+		filters=None,
+		sliding=False,
+		overlap=0.2,
+		epsilon_ratio=0.005,
+	):
+		"""Run instance segmentation on one BGR image and retain per-polygon confidence scores."""
+		filters=filters or {}
+		allowed=set(object_kinds) if object_kinds else set(self.object_mapping.values())
+		thresholds=detection_threshold or {}
+		results=[]
+
+		if sliding and self.inferencing_framesize:
+			h,w=image_bgr.shape[:2]
+			win=self.inferencing_framesize
+			step=max(1,int(win*(1-overlap)))
+			coords=[]
+			for y in range(0,max(1,h-win+1),step):
+				for x in range(0,max(1,w-win+1),step):
+					coords.append((x,y))
+			for (x,y) in coords:
+				crop=image_bgr[y:y+win,x:x+win]
+				output=self.inference([{'image':torch.as_tensor(crop.astype('float32').transpose(2,0,1))}])
+				instances=output[0]['instances'].to('cpu')
+				masks=instances.pred_masks.numpy().astype(np.uint8)
+				boxes=instances.pred_boxes.tensor.numpy()
+				classes=[self.object_mapping[str(c)] for c in instances.pred_classes.numpy()]
+				scores=instances.scores.numpy()
+				for i in range(len(masks)):
+					full_mask=np.zeros(image_bgr.shape[:2],dtype=np.uint8)
+					hm,wm=masks[i].shape
+					full_mask[y:y+hm,x:x+wm]=np.maximum(full_mask[y:y+hm,x:x+wm],masks[i])
+					results.append({'mask':full_mask,'score':float(scores[i]),'class':classes[i],'box':boxes[i]+np.array([x,y,x,y])})
+		else:
+			output=self.inference([{'image':torch.as_tensor(image_bgr.astype('float32').transpose(2,0,1))}])
+			instances=output[0]['instances'].to('cpu')
+			masks=instances.pred_masks.numpy().astype(np.uint8)
+			boxes=instances.pred_boxes.tensor.numpy()
+			classes=[self.object_mapping[str(c)] for c in instances.pred_classes.numpy()]
+			scores=instances.scores.numpy()
+			for i in range(len(masks)):
+				results.append({'mask':masks[i],'score':float(scores[i]),'class':classes[i],'box':boxes[i]})
+
+		if not results:
+			return []
+
+		temp_boxes=np.array([r['box'] for r in results])
+		temp_scores=np.array([r['score'] for r in results])
+		temp_classes=np.array([r['class'] for r in results])
+		kept=[]
+		for cs in np.unique(temp_classes):
+			if cs not in allowed:
+				continue
+			cs_inds=np.where(temp_classes==cs)[0]
+			keep=nms(torch.tensor(temp_boxes[cs_inds],dtype=torch.float32),torch.tensor(temp_scores[cs_inds],dtype=torch.float32),iou_threshold=0.5)
+			for k in keep:
+				kept.append(results[cs_inds[int(k)]])
+
+		predictions=[]
+		for cname in allowed:
+			cls_items=[r for r in kept if r['class']==cname]
+			if not cls_items:
+				continue
+			obj_masks=[r['mask'] for r in cls_items]
+			obj_scores=[r['score'] for r in cls_items]
+			if len(obj_masks)>1:
+				mask_area=np.maximum(1,np.sum(np.asarray(obj_masks),axis=(1,2)))
+				flat=csr_matrix(np.asarray(obj_masks,dtype=np.uint8).reshape(len(obj_masks),-1))
+				inter=np.asarray((flat @ flat.T).todense())
+				excl=np.zeros(len(obj_masks),dtype=bool)
+				excl[np.where((inter/mask_area[:,None]>0.8) & (mask_area[:,None]<mask_area[None,:]))[0]]=True
+				obj_masks=[m for m,ex in zip(obj_masks,excl) if not ex]
+				obj_scores=[s for s,ex in zip(obj_scores,excl) if not ex]
+
+			min_score=float(thresholds.get(cname,0.0)) if isinstance(thresholds,dict) else float(thresholds)
+			for mask,score in zip(obj_masks,obj_scores):
+				if score<min_score:
+					continue
+				closed=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+				area=float(np.sum(closed))
+				if area<=0:
+					continue
+				poly=mask_to_polygon(closed,epsilon_ratio=epsilon_ratio)
+				if len(poly)<3:
+					continue
+				if 'area' in filters and (area<filters['area'][0] or area>filters['area'][1]):
+					continue
+				predictions.append({'polygon':poly,'class_name':cname,'score':float(score)})
+
+		predictions.sort(key=lambda r: r['score'],reverse=True)
+		return predictions
 
 
 

@@ -1,0 +1,159 @@
+import json
+import os
+import threading
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from EZannot.annotator import (
+	TrainingCancelledError,
+	_ProgressHook,
+	export_as_labgym_detector,
+)
+from EZannot.flywheel import (
+	AutoAnnotateWorker,
+	FLYWHEEL_PRESETS,
+	get_preset_iterations,
+	prepare_training_stage,
+	validate_coco_for_labgym,
+)
+from EZannot.project_state import (
+	STATUS_AI_SUGGESTED,
+	STATUS_ANNOTATED,
+	STATUS_NO_SUBJECT,
+	STATUS_PENDING,
+	ImageState,
+	ProjectState,
+)
+
+
+def _write_img(path, w=120, h=90):
+	cv2.imwrite(str(path), np.full((h, w, 3), 210, dtype=np.uint8))
+
+
+def test_flywheel_presets_cpu_vs_cuda():
+	assert set(FLYWHEEL_PRESETS.keys()) == {'bootstrap', 'refinement', 'final'}
+	assert get_preset_iterations('bootstrap', 'cpu') < get_preset_iterations('bootstrap', 'cuda')
+	assert get_preset_iterations('bootstrap', 'cpu') < get_preset_iterations('final', 'cpu')
+
+
+def test_prepare_training_stage_filters_verified_only(tmp_path):
+	proj_dir = tmp_path / 'proj'
+	stage_dir = tmp_path / 'stage'
+	proj_dir.mkdir()
+	for name in ('ann.jpg', 'empty.jpg', 'pending.jpg', 'ai.jpg'):
+		_write_img(proj_dir / name)
+
+	state = ProjectState(project_name='p', image_dir=str(proj_dir))
+	state.set_classes_from_names(['punch'])
+	state.image_states = {
+		'ann.jpg': ImageState(status=STATUS_ANNOTATED),
+		'empty.jpg': ImageState(status=STATUS_NO_SUBJECT),
+		'pending.jpg': ImageState(status=STATUS_PENDING),
+		'ai.jpg': ImageState(status=STATUS_AI_SUGGESTED, confidences=[0.8]),
+	}
+	info = {
+		'ann.jpg': {'polygons': [[(10, 10), (60, 10), (60, 60), (10, 60)]], 'class_names': ['punch']},
+		'empty.jpg': {'polygons': [], 'class_names': []},
+		'ai.jpg': {'polygons': [[(5, 5), (25, 5), (25, 25)]], 'class_names': ['punch'], 'confidences': [0.8]},
+	}
+
+	res = prepare_training_stage(state, info, str(stage_dir), aug_methods=[])
+	assert res['annotated_count'] == 1
+	assert res['no_subject_count'] == 1
+	assert res['images_written'] == 2
+	assert os.path.isfile(stage_dir / 'ann.jpg')
+	assert os.path.isfile(stage_dir / 'empty.jpg')
+	assert not os.path.exists(stage_dir / 'ai.jpg')
+	assert not os.path.exists(stage_dir / 'pending.jpg')
+
+	val = validate_coco_for_labgym(str(stage_dir), res['json_path'])
+	assert val['valid'] is True
+	assert val['stats']['images'] == 2
+	assert val['stats']['annotations'] == 1
+
+
+def test_prepare_training_stage_requires_annotated_image(tmp_path):
+	proj_dir = tmp_path / 'proj'
+	proj_dir.mkdir()
+	_write_img(proj_dir / 'empty.jpg')
+	state = ProjectState(project_name='p', image_dir=str(proj_dir))
+	state.image_states['empty.jpg'] = ImageState(status=STATUS_NO_SUBJECT)
+	with pytest.raises(ValueError):
+		prepare_training_stage(state, {}, str(tmp_path / 'stage'))
+
+
+def test_validate_coco_for_labgym_catches_errors(tmp_path):
+	bad = {
+		'categories': [{'id': 1, 'name': 'monkey'}],
+		'images': [{'id': 0, 'file_name': 'missing.jpg', 'width': 100, 'height': 100}],
+		'annotations': [{'id': 0, 'image_id': 0, 'category_id': 1, 'segmentation': [[1, 1, 2, 2]]}],
+	}
+	jp = tmp_path / 'annotations.json'
+	jp.write_text(json.dumps(bad))
+	val = validate_coco_for_labgym(str(tmp_path), str(jp))
+	assert val['valid'] is False
+	assert len(val['errors']) >= 2
+
+
+def test_export_as_labgym_detector_translates_keys(tmp_path):
+	ann_dir = tmp_path / 'round_1'
+	out_dir = tmp_path / 'labgym_det'
+	ann_dir.mkdir()
+	(ann_dir / 'model_final.pth').write_bytes(b'weights')
+	(ann_dir / 'config.yaml').write_text('MODEL: {}')
+	(ann_dir / 'model_parameters.txt').write_text(json.dumps({
+		'object_names': ['punch', 'other'],
+		'object_mapping': {'0': 'punch', '1': 'other'},
+		'inferencing_framesize': 1280,
+		'black_background': 1,
+	}))
+
+	res = export_as_labgym_detector(str(ann_dir), str(out_dir))
+	assert res['animal_names'] == ['punch', 'other']
+	assert os.path.isfile(out_dir / 'model_final.pth')
+	assert os.path.isfile(out_dir / 'config.yaml')
+	out_params = json.loads((out_dir / 'model_parameters.txt').read_text())
+	assert out_params['animal_names'] == ['punch', 'other']
+	assert out_params['animal_mapping'] == {'0': 'punch', '1': 'other'}
+	assert out_params['inferencing_framesize'] == 1280
+	assert 'object_names' not in out_params
+
+
+def test_auto_annotate_worker_retains_confidence_scores(tmp_path):
+	ann_dir = tmp_path / 'model'
+	ann_dir.mkdir()
+	(ann_dir / 'model_parameters.txt').write_text(json.dumps({'object_names': ['punch']}))
+	p1 = tmp_path / 'f1.jpg'
+	_write_img(p1)
+
+	class FakeAnnotator:
+		def load(self, path, kinds):
+			self.kinds = kinds
+
+		def predict_image_with_scores(self, img, object_kinds=None, detection_threshold=None, epsilon_ratio=0.005):
+			return [
+				{'polygon': [(5, 5), (30, 5), (30, 30)], 'class_name': 'punch', 'score': 0.92},
+				{'polygon': [(50, 50), (70, 50), (70, 70)], 'class_name': 'punch', 'score': 0.41},
+			]
+
+	worker = AutoAnnotateWorker(str(ann_dir), [str(p1)], score_floor=0.25, annotator_factory=FakeAnnotator)
+	res = worker.run_sync()
+	assert 'f1.jpg' in res
+	assert res['f1.jpg']['confidences'] == [0.92, 0.41]
+	assert len(res['f1.jpg']['polygons']) == 2
+
+
+def test_progress_hook_reports_and_cancels():
+	seen = []
+	stop = threading.Event()
+	hook = _ProgressHook(max_iter=10, progress_callback=lambda i, m, l: seen.append((i, m, l)), stop_event=stop)
+	hook.trainer = SimpleNamespace(iter=2, storage=SimpleNamespace(latest=lambda: {'total_loss': (0.45, 2)}))
+	hook.after_step()
+	assert seen == [(3, 10, 0.45)]
+
+	stop.set()
+	with pytest.raises(TrainingCancelledError):
+		hook.after_step()
