@@ -1,4 +1,5 @@
 import os
+import ssl
 import cv2
 import json
 import random
@@ -9,6 +10,26 @@ from pycocotools import mask as mk
 import pandas as pd
 from scipy.ndimage import rotate
 from PIL import Image
+
+
+def ensure_ssl_certificates():
+	"""Ensure OpenSSL/urllib can verify HTTPS certs on python.org macOS installs using certifi."""
+	env_ca = os.environ.get('SSL_CERT_FILE')
+	if env_ca and os.path.isfile(env_ca):
+		return env_ca
+	default_ca = ssl.get_default_verify_paths().cafile
+	if default_ca and os.path.isfile(default_ca):
+		return default_ca
+	try:
+		import certifi
+		ca = certifi.where()
+		if ca and os.path.isfile(ca):
+			os.environ['SSL_CERT_FILE'] = ca
+			os.environ.setdefault('REQUESTS_CA_BUNDLE', ca)
+			return ca
+	except Exception:
+		pass
+	return None
 
 
 def compute_device(prefer_mps=True):

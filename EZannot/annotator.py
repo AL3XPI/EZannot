@@ -21,7 +21,7 @@ from EZannot.detectron2.engine.train_loop import HookBase
 from EZannot.detectron2.utils.visualizer import Visualizer
 from EZannot.detectron2.evaluation import COCOEvaluator,inference_on_dataset
 from EZannot.detectron2.modeling import build_model
-from .tools import compute_device,mask_to_polygon
+from .tools import compute_device,ensure_ssl_certificates,mask_to_polygon
 
 
 class TrainingCancelledError(Exception):
@@ -122,6 +122,7 @@ class Annotator():
 			DatasetCatalog.remove('EZannot_annotator_train')
 			MetadataCatalog.remove('EZannot_annotator_train')
 
+		ensure_ssl_certificates()
 		register_coco_instances('EZannot_annotator_train',{},path_to_annotation,path_to_trainingimages)
 
 		datasetcat=DatasetCatalog.get('EZannot_annotator_train')
@@ -151,7 +152,7 @@ class Annotator():
 		cfg.MODEL.ROI_HEADS.NUM_CLASSES=int(len(classnames))
 		cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST=0.5
 		cfg.MODEL.DEVICE=self.device
-		cfg.SOLVER.IMS_PER_BATCH=4
+		cfg.SOLVER.IMS_PER_BATCH=2 if self.device=='cpu' else 4
 		cfg.SOLVER.MAX_ITER=int(iteration_num)
 		cfg.SOLVER.BASE_LR=0.001
 		cfg.SOLVER.WARMUP_ITERS=int(iteration_num*0.1)
@@ -168,6 +169,8 @@ class Annotator():
 		progress_hook=_ProgressHook(int(iteration_num),progress_callback=progress_callback,stop_event=stop_event)
 		if progress_callback is not None or stop_event is not None:
 			trainer.register_hooks([progress_hook])
+		if progress_callback is not None:
+			progress_callback(0,int(iteration_num),None)
 		trainer.resume_or_load(False)
 		trainer.train()
 

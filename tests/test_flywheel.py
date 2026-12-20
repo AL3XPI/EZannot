@@ -157,3 +157,21 @@ def test_progress_hook_reports_and_cancels():
 	stop.set()
 	with pytest.raises(TrainingCancelledError):
 		hook.after_step()
+
+
+def test_ensure_ssl_certificates_sets_certifi_when_missing(monkeypatch):
+	import ssl
+	from types import SimpleNamespace
+	from EZannot.tools import ensure_ssl_certificates
+
+	monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+	monkeypatch.delenv('REQUESTS_CA_BUNDLE', raising=False)
+	monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile='/nonexistent/cert.pem'))
+
+	ca = ensure_ssl_certificates()
+	assert ca is not None and os.path.isfile(ca)
+	assert os.environ.get('SSL_CERT_FILE') == ca
+	assert os.environ.get('REQUESTS_CA_BUNDLE') == ca
+	ctx = ssl.create_default_context()
+	assert ctx.cert_store_stats()['x509_ca'] > 0
+

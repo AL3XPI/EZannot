@@ -162,7 +162,7 @@ class QuickTrainDialog(wx.Dialog):
 	"""Non-blocking flywheel Quick-Train dialog with device-aware presets, loss readout, and Cancel."""
 
 	def __init__(self, parent, project_state: ProjectState, information: dict, image_paths: list[str]):
-		super().__init__(parent, title='Quick-Train Annotator (Active-Learning Round)', size=(580, 420))
+		super().__init__(parent, title='Quick-Train Annotator (Active-Learning Round)', size=(580, 460))
 		self.project_state = project_state
 		self.information = information
 		self.image_paths = image_paths
@@ -185,7 +185,7 @@ class QuickTrainDialog(wx.Dialog):
 			self,
 			label=(
 				f'Verified training data: {counts[STATUS_ANNOTATED]} Annotated  •  '
-				f'{counts[STATUS_NO_SUBJECT]} No Subject  (AI-Suggested & Pending excluded)\n'
+				f'{counts[STATUS_NO_SUBJECT]} No Subject  (AI-Suggested && Pending excluded)\n'
 				f'Next model round: round_{self.project_state.flywheel_round + 1}   •   Device: {dev_label}'
 			),
 		)
@@ -210,6 +210,17 @@ class QuickTrainDialog(wx.Dialog):
 			size=(110, -1),
 		)
 		grid.Add(self.spin_iters, 0)
+
+		grid.Add(wx.StaticText(self, label='Training Size:'), 0, wx.ALIGN_CENTER_VERTICAL)
+		self._size_values = [640, 800, 1024, None]
+		self.choice_size = wx.Choice(self, choices=[
+			'Fast — 640 px (recommended on Mac CPU)',
+			'Balanced — 800 px',
+			'High — 1024 px (GPU)',
+			'Native image width',
+		])
+		self.choice_size.SetSelection(2 if self.device == 'cuda' else 0)
+		grid.Add(self.choice_size, 1, wx.EXPAND)
 
 		grid.Add(wx.StaticText(self, label='Background:'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self.choice_bg = wx.Choice(self, choices=['Lighter / normal background', 'Black / darker background'])
@@ -258,10 +269,12 @@ class QuickTrainDialog(wx.Dialog):
 			aug = list(FLYWHEEL_PRESETS[self._preset_keys[sel]]['aug_methods'])
 		black_bg = 0 if self.choice_bg.GetSelection() == 1 else 1
 		iters = int(self.spin_iters.GetValue())
+		inf_size = self._size_values[self.choice_size.GetSelection()]
 
 		self.btn_start.Enable(False)
 		self.choice_preset.Enable(False)
 		self.spin_iters.Enable(False)
+		self.choice_size.Enable(False)
 		self.chk_light_aug.Enable(False)
 		self.gauge.SetRange(max(1, iters))
 		self.gauge.SetValue(0)
@@ -272,6 +285,7 @@ class QuickTrainDialog(wx.Dialog):
 			iterations=iters,
 			aug_methods=aug,
 			black_background=black_bg,
+			inference_size=inf_size,
 			on_progress=lambda p: wx.CallAfter(self._on_progress, p),
 			on_finished=lambda m, e: wx.CallAfter(self._on_finished, m, e),
 		)
@@ -296,6 +310,7 @@ class QuickTrainDialog(wx.Dialog):
 		self.btn_start.Enable(True)
 		self.choice_preset.Enable(True)
 		self.spin_iters.Enable(True)
+		self.choice_size.Enable(True)
 		self.chk_light_aug.Enable(True)
 
 		if isinstance(err, TrainingCancelledError):

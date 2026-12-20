@@ -5,6 +5,9 @@ from EZannot import __version__,gui_main
 
 def main():
 
+	from EZannot.tools import ensure_ssl_certificates
+	ensure_ssl_certificates()
+
 	try:
 
 		current_version=version.parse(__version__)

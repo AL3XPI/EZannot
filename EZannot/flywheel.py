@@ -182,6 +182,7 @@ class TrainWorker:
 		aug_methods: Optional[list[str]] = None,
 		num_rois: int = 128,
 		black_background: int = 1,
+		inference_size: Optional[int] = None,
 		on_progress: Optional[Callable[[dict], None]] = None,
 		on_finished: Optional[Callable[[Optional[dict], Optional[Exception]], None]] = None,
 	):
@@ -191,6 +192,7 @@ class TrainWorker:
 		self.aug_methods = list(aug_methods or [])
 		self.num_rois = int(num_rois)
 		self.black_background = int(black_background)
+		self.inference_size = int(inference_size) if inference_size is not None else None
 		self.on_progress = on_progress
 		self.on_finished = on_finished
 		self.stop_event = threading.Event()
@@ -233,15 +235,23 @@ class TrainWorker:
 						break
 			if sample_img is None:
 				raise RuntimeError('Failed to read staged training image.')
-			inference_size = int(sample_img.shape[1])
-
+			native_width = int(sample_img.shape[1])
 			annotator = Annotator()
+			if self.inference_size is not None:
+				inference_size = min(native_width, self.inference_size)
+			else:
+				inference_size = min(native_width, 1024 if annotator.device == 'cuda' else 640)
 
 			def _cb(it: int, max_it: int, loss: Optional[float]):
 				elapsed = time.time() - start_t
 				eta = ((elapsed / max(1, it)) * max(0, max_it - it)) if it >= 2 else None
+				phase = (
+					'Downloading/loading pretrained weights…'
+					if it == 0
+					else f'Training round {round_num} ({annotator.device.upper()}, {inference_size}px)…'
+				)
 				self._emit({
-					'phase': f'Training round {round_num} ({annotator.device.upper()})…',
+					'phase': phase,
 					'iter': it,
 					'max_iter': max_it,
 					'loss': loss,
