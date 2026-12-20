@@ -159,6 +159,7 @@ class AnnotationCanvas(wx.Panel):
 		self._pan_start_cursor: tuple[float, float] = (0.0, 0.0)
 		self._pan_start_offset: tuple[float, float] = (0.0, 0.0)
 		self._space_held: bool = False
+		self._needs_initial_fit: bool = False
 		self.overlay_banner: str = ''
 
 		self.Bind(wx.EVT_PAINT, self.on_paint)
@@ -189,6 +190,7 @@ class AnnotationCanvas(wx.Panel):
 		self.hovered_vertex = None
 		self._dragging_vertex = None
 		self._dragging_box_start = None
+		self._needs_initial_fit = bool(auto_fit)
 		if auto_fit:
 			self.fit_to_view()
 		self.Refresh()
@@ -259,10 +261,9 @@ class AnnotationCanvas(wx.Panel):
 			return
 		iw, ih = self.wx_image.GetSize()
 		cw, ch = self.GetClientSize()
-		if iw <= 0 or ih <= 0 or cw <= 0 or ch <= 0:
-			self.scale = 1.0
-			self.offset_x = 0.0
-			self.offset_y = 0.0
+		if iw <= 0 or ih <= 0 or cw <= 50 or ch <= 50:
+			# Defer initial fit until sizer layout gives the canvas its real size
+			self._needs_initial_fit = True
 			return
 		pad = 16
 		avail_w = max(1, cw - pad * 2)
@@ -270,6 +271,7 @@ class AnnotationCanvas(wx.Panel):
 		self.scale = max(self.min_scale, min(avail_w / iw, avail_h / ih, self.max_scale))
 		self.offset_x = (cw - iw * self.scale) / 2.0
 		self.offset_y = (ch - ih * self.scale) / 2.0
+		self._needs_initial_fit = False
 		self.Refresh()
 
 	def canvas_to_image(self, cx: float, cy: float, clamp: bool = True) -> Optional[tuple[int, int]]:
@@ -308,6 +310,10 @@ class AnnotationCanvas(wx.Panel):
 		return self._scaled_bitmap
 
 	def on_size(self, event):
+		if self._needs_initial_fit and self.wx_image is not None:
+			cw, ch = self.GetClientSize()
+			if cw > 50 and ch > 50:
+				self.fit_to_view()
 		self.Refresh()
 		event.Skip()
 

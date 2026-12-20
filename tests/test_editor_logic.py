@@ -144,3 +144,41 @@ def test_sam2_service_real_punch_point_and_box(tmp_path):
 
 	svc.unload()
 	assert not svc.is_loaded
+
+
+def test_sam2_service_rejects_git_lfs_pointer(tmp_path):
+	pt = tmp_path / 'sam2.1_hiera_large.pt'
+	cfg = tmp_path / 'sam2.1_hiera_l.yaml'
+	pt.write_bytes(
+		b'version https://git-lfs.github.com/spec/v1\n'
+		b'oid sha256:0000\nsize 898083611\n'
+	)
+	cfg.write_text('model: {}')
+	svc = SAM2Service()
+	assert svc.load(str(cfg), str(pt)) is False
+	assert svc.last_error is not None
+	assert 'Git LFS pointer' in svc.last_error
+
+
+def test_canvas_defers_fit_until_real_size(tmp_path):
+	import cv2
+	import wx
+	from EZannot.editor_canvas import AnnotationCanvas
+
+	img_path = tmp_path / 'sample.jpg'
+	cv2.imwrite(str(img_path), np.zeros((1080, 1920, 3), dtype=np.uint8))
+
+	app = wx.App.Get() or wx.App(False)
+	frame = wx.Frame(None, size=(1200, 800))
+	canvas = AnnotationCanvas(frame)
+	canvas.SetClientSize((20, 20))
+	canvas.set_image('sample.jpg', str(img_path), auto_fit=True)
+	assert canvas._needs_initial_fit is True
+	assert canvas.scale == 1.0  # did NOT clamp to tiny 0.08 scale
+
+	canvas.SetClientSize((1000, 700))
+	canvas.fit_to_view()
+	assert canvas._needs_initial_fit is False
+	assert 0.45 < canvas.scale < 0.60
+	frame.Destroy()
+	_ = app

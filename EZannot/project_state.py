@@ -504,18 +504,52 @@ def _find_pt_and_yaml(folder: str) -> tuple[Optional[str], Optional[str]]:
 	return pt_path, yaml_path
 
 
-def discover_sam2_models(extra_dirs: Optional[list[str]] = None) -> list[tuple[str, str, str, str]]:
-	"""Discover local SAM2 model directories containing a .pt checkpoint and .yaml config.
+def is_git_lfs_pointer(path: str) -> bool:
+	"""Return True if path is a Git LFS pointer text stub rather than downloaded binary weights."""
+	if not path or not os.path.isfile(path):
+		return False
+	try:
+		with open(path, 'rb') as f:
+			head = f.read(64)
+		return head.startswith(b'version https://git-lfs.github.com/spec/')
+	except OSError:
+		return False
 
+
+def is_valid_sam2_checkpoint(pt_path: str) -> bool:
+	"""Return True if pt_path is a real downloaded checkpoint (not missing, tiny, or a Git LFS stub)."""
+	if not pt_path or not os.path.isfile(pt_path):
+		return False
+	try:
+		if os.path.getsize(pt_path) < 1024:
+			return False
+	except OSError:
+		return False
+	return not is_git_lfs_pointer(pt_path)
+
+
+def _dir_identity(folder: str):
+	"""Return a case-insensitive filesystem identity key for deduplicating paths on macOS/Linux/Windows."""
+	try:
+		st = os.stat(folder)
+		return (st.st_dev, st.st_ino)
+	except OSError:
+		return os.path.normcase(os.path.realpath(folder))
+
+
+def discover_sam2_models(extra_dirs: Optional[list[str]] = None) -> list[tuple[str, str, str, str]]:
+	"""Discover valid local SAM2 model directories containing real .pt weights and a .yaml config.
+
+	Skips Git LFS pointer stubs and deduplicates case-insensitive/symlinked directories.
 	Returns list of (display_label, folder_path, checkpoint_pt, config_yaml).
 	"""
 	pkg_dir = Path(__file__).resolve().parent
 	repo_root = pkg_dir.parent
 	search_roots = [
-		str(pkg_dir / 'sam2 models'),
-		str(repo_root / 'SAM2 models'),
 		str(repo_root.parent / 'sam2 models'),
 		str(repo_root.parent / 'SAM2 models'),
+		str(pkg_dir / 'sam2 models'),
+		str(repo_root / 'SAM2 models'),
 	]
 	if extra_dirs:
 		for d in extra_dirs:
@@ -523,24 +557,24 @@ def discover_sam2_models(extra_dirs: Optional[list[str]] = None) -> list[tuple[s
 				search_roots.append(d)
 
 	found: list[tuple[str, str, str, str]] = []
-	seen_real: set[str] = set()
+	seen_dirs: set = set()
 
 	def consider_folder(folder: str, prefix: str = '') -> None:
 		if not folder or not os.path.isdir(folder):
 			return
-		real = os.path.realpath(folder)
-		if real in seen_real:
+		ident = _dir_identity(folder)
+		if ident in seen_dirs:
 			return
 		pt, cfg = _find_pt_and_yaml(folder)
-		if pt and cfg:
-			seen_real.add(real)
-			label = f'{prefix}{os.path.basename(os.path.normpath(folder))} ({os.path.basename(pt)})'
+		if pt and cfg and is_valid_sam2_checkpoint(pt):
+			seen_dirs.add(ident)
+			size_mb = max(1, int(round(os.path.getsize(pt) / (1024 * 1024))))
+			label = f'{prefix}{os.path.basename(os.path.normpath(folder))} ({os.path.basename(pt)}, {size_mb} MB)'
 			found.append((label, folder, pt, cfg))
 
 	for root in search_roots:
 		if not root or not os.path.isdir(root):
 			continue
-		# Root itself might be a model folder
 		consider_folder(root)
 		for name in sorted(os.listdir(root)):
 			if name.startswith('.') or name in ('__pycache__', '__init__'):

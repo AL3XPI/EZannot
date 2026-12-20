@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
+from .project_state import is_git_lfs_pointer, is_valid_sam2_checkpoint
 from .tools import compute_device, mask_to_polygon
 
 
@@ -72,6 +73,18 @@ class SAM2Service:
 				and self._model_cp == model_cp
 			):
 				return True
+
+			if is_git_lfs_pointer(model_cp):
+				self.last_error = (
+					f'"{os.path.basename(model_cp)}" is a Git LFS pointer stub '
+					'(not downloaded weights). Select a folder with real SAM2 .pt weights.'
+				)
+				return False
+			if not is_valid_sam2_checkpoint(model_cp):
+				self.last_error = (
+					f'"{os.path.basename(model_cp)}" is missing or not a valid SAM2 checkpoint.'
+				)
+				return False
 
 			self.last_error = None
 			self._cache.clear()

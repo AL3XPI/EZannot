@@ -44,6 +44,7 @@ from .project_state import (
 	ProjectState,
 	RecentProjectsStore,
 	discover_sam2_models,
+	is_valid_sam2_checkpoint,
 	project_exists,
 	reconcile_images,
 )
@@ -716,7 +717,9 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		if state.pool_dir:
 			self.txt_pool_dir.SetValue(state.pool_dir)
 		if state.sam2_model_dir and os.path.isdir(state.sam2_model_dir):
-			self._ensure_sam2_in_choice(state.sam2_model_dir)
+			pt, cfg = _find_pt_yaml(state.sam2_model_dir)
+			if pt and cfg and is_valid_sam2_checkpoint(pt):
+				self._ensure_sam2_in_choice(state.sam2_model_dir)
 		self.active_annotator_dir = state.active_annotator_dir
 
 		if project_exists(folder):
@@ -765,6 +768,13 @@ class PanelLv2_ProjectSetup(wx.Panel):
 			pt, cfg = _find_pt_yaml(folder)
 			if not pt or not cfg:
 				wx.MessageBox('Selected folder must contain both a .pt checkpoint and a .yaml config file.', 'Invalid SAM2 Folder', wx.OK | wx.ICON_ERROR)
+			elif not is_valid_sam2_checkpoint(pt):
+				wx.MessageBox(
+					f'"{os.path.basename(pt)}" is a Git LFS pointer stub (not downloaded weights).\n\n'
+					'Select a folder containing the real downloaded SAM2 .pt file.',
+					'Invalid SAM2 Checkpoint',
+					wx.OK | wx.ICON_ERROR,
+				)
 			else:
 				self._ensure_sam2_in_choice(folder)
 		dlg.Destroy()
@@ -820,14 +830,19 @@ def open_project_workspace(parent, folder: str, on_saved: Optional[Callable] = N
 	if not paths:
 		wx.MessageBox('No supported images found in this folder.', 'Empty Folder', wx.OK | wx.ICON_WARNING)
 		return None
-	if not state.sam2_model_dir:
+	pt_cur, cfg_cur = _find_pt_yaml(state.sam2_model_dir) if state.sam2_model_dir else (None, None)
+	if not (pt_cur and cfg_cur and is_valid_sam2_checkpoint(pt_cur)):
 		recent = RecentProjectsStore()
+		healed = ''
 		if recent.default_sam2_model_dir and os.path.isdir(recent.default_sam2_model_dir):
-			state.sam2_model_dir = recent.default_sam2_model_dir
-		else:
+			pt_d, cfg_d = _find_pt_yaml(recent.default_sam2_model_dir)
+			if pt_d and cfg_d and is_valid_sam2_checkpoint(pt_d):
+				healed = recent.default_sam2_model_dir
+		if not healed:
 			models = discover_sam2_models()
 			if models:
-				state.sam2_model_dir = models[0][1]
+				healed = models[0][1]
+		state.sam2_model_dir = healed
 	if not state.classes:
 		dlg = wx.TextEntryDialog(parent, 'Enter class names (comma-separated):', 'Object Classes', value='subject')
 		if dlg.ShowModal() != wx.ID_OK or not dlg.GetValue().strip():
@@ -912,6 +927,8 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		self.Bind(wx.EVT_KEY_UP, self.on_key_up)
 		self.Show()
 		self.Centre()
+		wx.CallAfter(self.Layout)
+		wx.CallAfter(self.canvas.fit_to_view)
 
 	def _init_ui(self) -> None:
 		root_panel = wx.Panel(self)
@@ -1268,9 +1285,17 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			return True
 		model_dir = self.project_state.sam2_model_dir
 		pt, cfg = _find_pt_yaml(model_dir)
-		if not pt or not cfg:
-			self.flash('No SAM2 model configured — use Polygon (P) or pick a SAM2 folder.')
-			return False
+		if not (pt and cfg and is_valid_sam2_checkpoint(pt)):
+			# Auto-heal stale or Git LFS pointer paths to a real local checkpoint if available
+			models = discover_sam2_models()
+			if models:
+				_, model_dir, pt, cfg = models[0]
+				self.project_state.sam2_model_dir = model_dir
+				self.mark_dirty()
+				self._update_sam2_sidebar()
+			else:
+				self.flash('No valid SAM2 model configured — use Polygon (P) or pick a SAM2 folder.')
+				return False
 		self.flash('Loading SAM2 model (once per session)…')
 		wx.YieldIfNeeded()
 		ok = self.sam2_service.load(cfg, pt, prefer_mps=True)

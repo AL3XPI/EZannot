@@ -161,10 +161,36 @@ def test_recent_projects_store_isolated(tmp_path, monkeypatch):
 def test_discover_sam2_models_finds_pt_and_yaml(tmp_path):
 	model_dir = tmp_path / 'tiny_test'
 	model_dir.mkdir()
-	(model_dir / 'sam2.1_hiera_tiny.pt').write_bytes(b'fake')
+	(model_dir / 'sam2.1_hiera_tiny.pt').write_bytes(b'\x80\x02' + b'\x00' * 2048)
 	(model_dir / 'sam2.1_hiera_t.yaml').write_text('model: {}')
 	found = discover_sam2_models(extra_dirs=[str(tmp_path)])
 	matching = [f for f in found if os.path.realpath(f[1]) == os.path.realpath(str(model_dir))]
 	assert len(matching) == 1
 	assert matching[0][2].endswith('sam2.1_hiera_tiny.pt')
 	assert matching[0][3].endswith('sam2.1_hiera_t.yaml')
+
+
+def test_discover_sam2_skips_git_lfs_pointers_and_deduplicates(tmp_path):
+	lfs_dir = tmp_path / 'lfs_stub'
+	lfs_dir.mkdir()
+	(lfs_dir / 'sam2.1_hiera_large.pt').write_bytes(
+		b'version https://git-lfs.github.com/spec/v1\n'
+		b'oid sha256:2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318\n'
+		b'size 898083611\n'
+	)
+	(lfs_dir / 'sam2.1_hiera_l.yaml').write_text('model: {}')
+
+	real_dir = tmp_path / 'real_tiny'
+	real_dir.mkdir()
+	(real_dir / 'sam2.1_hiera_tiny.pt').write_bytes(b'\x80\x02' + b'\x00' * 2048)
+	(real_dir / 'sam2.1_hiera_t.yaml').write_text('model: {}')
+
+	link_dir = tmp_path / 'real_tiny_link'
+	os.symlink(str(real_dir), str(link_dir))
+
+	found = discover_sam2_models(extra_dirs=[str(tmp_path), str(link_dir), str(real_dir)])
+	paths = [os.path.realpath(f[1]) for f in found]
+	assert os.path.realpath(str(lfs_dir)) not in paths
+	assert paths.count(os.path.realpath(str(real_dir))) == 1
+	matching = [f for f in found if os.path.realpath(f[1]) == os.path.realpath(str(real_dir))]
+	assert 'MB)' in matching[0][0]
