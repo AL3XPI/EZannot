@@ -13,6 +13,7 @@ from .flywheel import (
 	FLYWHEEL_PRESETS,
 	AutoAnnotateWorker,
 	TrainWorker,
+	discover_project_models,
 	get_preset_iterations,
 	validate_coco_for_labgym,
 )
@@ -39,6 +40,22 @@ AUG_OPTIONS = [
 	'random dimming',
 	'random blurring',
 ]
+
+
+def compute_batch_options(total_pending: int) -> list[tuple[str, Optional[int]]]:
+	"""Build fixed counts, percentage options, All Pending, and Custom for Auto-Annotate batching."""
+	total = max(0, int(total_pending))
+	opts: list[tuple[str, Optional[int]]] = []
+	for fixed in (25, 50, 100):
+		if fixed < total:
+			opts.append((f'Next {fixed}', fixed))
+	for pct in (10, 25, 50):
+		n = max(1, int(round(total * (pct / 100.0))))
+		if 0 < n < total:
+			opts.append((f'{pct}% of Pending ({n})', n))
+	opts.append((f'All Pending ({total})', None))
+	opts.append(('Custom...', -1))
+	return opts
 
 
 def _fmt_time(seconds: Optional[float]) -> str:
@@ -162,7 +179,7 @@ class QuickTrainDialog(wx.Dialog):
 	"""Non-blocking flywheel Quick-Train dialog with device-aware presets, loss readout, and Cancel."""
 
 	def __init__(self, parent, project_state: ProjectState, information: dict, image_paths: list[str]):
-		super().__init__(parent, title='Train Annotator', size=(560, 440))
+		super().__init__(parent, title='Train Annotator', size=(560, 480))
 		self.project_state = project_state
 		self.information = information
 		self.image_paths = image_paths
@@ -170,6 +187,11 @@ class QuickTrainDialog(wx.Dialog):
 		self.worker: Optional[TrainWorker] = None
 		self.trained_metrics: Optional[dict] = None
 		self.launch_auto_annotate: bool = False
+		self.discovered_models = discover_project_models(
+			project_state.image_dir,
+			extra_dirs=[project_state.active_annotator_dir] if project_state.active_annotator_dir else None,
+		)
+		self.latest_model = self.discovered_models[0] if self.discovered_models else None
 
 		self._build_ui()
 		self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -195,17 +217,20 @@ class QuickTrainDialog(wx.Dialog):
 
 		grid.Add(wx.StaticText(self, label='Preset:'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self._preset_keys = ['bootstrap', 'refinement', 'final']
+		default_preset_idx = 1 if (counts[STATUS_ANNOTATED] >= 50 and self.latest_model is not None) else 0
 		self.choice_preset = wx.Choice(self, choices=[FLYWHEEL_PRESETS[k]['label'] for k in self._preset_keys] + ['Custom'])
-		self.choice_preset.SetSelection(0)
+		self.choice_preset.SetSelection(default_preset_idx)
 		self.choice_preset.Bind(wx.EVT_CHOICE, self._on_preset_changed)
 		grid.Add(self.choice_preset, 1, wx.EXPAND)
 
+		use_warm_default = self.latest_model is not None
+		init_iters = get_preset_iterations(self._preset_keys[default_preset_idx], self.device, warm_start=use_warm_default)
 		grid.Add(wx.StaticText(self, label='Iterations:'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self.spin_iters = wx.SpinCtrl(
 			self,
 			min=20,
 			max=100000,
-			initial=get_preset_iterations('bootstrap', self.device),
+			initial=init_iters,
 			size=(110, -1),
 		)
 		grid.Add(self.spin_iters, 0)
@@ -230,9 +255,19 @@ class QuickTrainDialog(wx.Dialog):
 
 		root.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
 
-		self.chk_light_aug = wx.CheckBox(self, label='Use preset augmentation in temp folder (keeps raw frames unchanged)')
+		self.chk_light_aug = wx.CheckBox(self, label='Use in-memory augmentation (flip + brightness/contrast)')
 		self.chk_light_aug.SetValue(True)
 		root.Add(self.chk_light_aug, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+
+		self.chk_warm_start: Optional[wx.CheckBox] = None
+		if self.latest_model is not None:
+			proj_classes = sorted(self.project_state.class_names)
+			model_classes = sorted(self.latest_model.get('object_names') or [])
+			suffix = 'faster convergence' if proj_classes == model_classes else 'backbone only, classes changed'
+			self.chk_warm_start = wx.CheckBox(self, label=f'Warm-start from {self.latest_model["name"]} ({suffix})')
+			self.chk_warm_start.SetValue(True)
+			self.chk_warm_start.Bind(wx.EVT_CHECKBOX, self._on_preset_changed)
+			root.Add(self.chk_warm_start, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 
 		# Progress area
 		self.lbl_phase = wx.StaticText(self, label='Ready.')
@@ -259,7 +294,8 @@ class QuickTrainDialog(wx.Dialog):
 	def _on_preset_changed(self, event):
 		sel = self.choice_preset.GetSelection()
 		if 0 <= sel < len(self._preset_keys):
-			self.spin_iters.SetValue(get_preset_iterations(self._preset_keys[sel], self.device))
+			warm = bool(self.chk_warm_start and self.chk_warm_start.GetValue())
+			self.spin_iters.SetValue(get_preset_iterations(self._preset_keys[sel], self.device, warm_start=warm))
 
 	def _on_start(self, event):
 		if self.worker is not None:
@@ -268,15 +304,22 @@ class QuickTrainDialog(wx.Dialog):
 		aug = []
 		if self.chk_light_aug.GetValue() and 0 <= sel < len(self._preset_keys):
 			aug = list(FLYWHEEL_PRESETS[self._preset_keys[sel]]['aug_methods'])
+		elif self.chk_light_aug.GetValue():
+			aug = list(FLYWHEEL_PRESETS['refinement']['aug_methods'])
 		black_bg = 0 if self.choice_bg.GetSelection() == 1 else 1
 		iters = int(self.spin_iters.GetValue())
 		inf_size = self._size_values[self.choice_size.GetSelection()]
+		init_weights = None
+		if self.chk_warm_start is not None and self.chk_warm_start.GetValue() and self.latest_model is not None:
+			init_weights = os.path.join(self.latest_model['path'], 'model_final.pth')
 
 		self.btn_start.Enable(False)
 		self.choice_preset.Enable(False)
 		self.spin_iters.Enable(False)
 		self.choice_size.Enable(False)
 		self.chk_light_aug.Enable(False)
+		if self.chk_warm_start is not None:
+			self.chk_warm_start.Enable(False)
 		self.gauge.SetRange(max(1, iters))
 		self.gauge.SetValue(0)
 
@@ -287,6 +330,7 @@ class QuickTrainDialog(wx.Dialog):
 			aug_methods=aug,
 			black_background=black_bg,
 			inference_size=inf_size,
+			init_weights=init_weights,
 			on_progress=lambda p: wx.CallAfter(self._on_progress, p),
 			on_finished=lambda m, e: wx.CallAfter(self._on_finished, m, e),
 		)
@@ -313,6 +357,8 @@ class QuickTrainDialog(wx.Dialog):
 		self.spin_iters.Enable(True)
 		self.choice_size.Enable(True)
 		self.chk_light_aug.Enable(True)
+		if self.chk_warm_start is not None:
+			self.chk_warm_start.Enable(True)
 
 		if isinstance(err, TrainingCancelledError):
 			self.lbl_phase.SetLabel('Training cancelled.')
@@ -357,10 +403,18 @@ class AutoAnnotateDialog(wx.Dialog):
 	"""Batch auto-annotate Pending frames and move them into AI-Suggested with confidence scores."""
 
 	def __init__(self, parent, project_state: ProjectState, pending_paths: list[str]):
-		super().__init__(parent, title='Auto-Annotate Pending Images', size=(560, 360))
+		super().__init__(parent, title='Auto-Annotate Pending Images', size=(580, 420))
 		self.project_state = project_state
 		self.pending_paths = list(pending_paths)
-		self.annotator_dir = project_state.active_annotator_dir or ''
+		self.discovered_models = discover_project_models(
+			project_state.image_dir,
+			extra_dirs=[project_state.active_annotator_dir] if project_state.active_annotator_dir else None,
+		)
+		self.annotator_dir = (
+			self.discovered_models[0]['path']
+			if self.discovered_models
+			else (project_state.active_annotator_dir or '')
+		)
 		self.results: Optional[dict] = None
 		self.selected_sort_mode = 'low_conf'
 		self.worker: Optional[AutoAnnotateWorker] = None
@@ -377,23 +431,42 @@ class AutoAnnotateDialog(wx.Dialog):
 			12,
 		)
 
+		row_model_pick = wx.BoxSizer(wx.HORIZONTAL)
+		row_model_pick.Add(wx.StaticText(self, label='Model (newest first):'), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		model_labels = [
+			f'{m["name"]} (newest)' if i == 0 else m['name']
+			for i, m in enumerate(self.discovered_models)
+		] + ['Browse folder...']
+		self.choice_model = wx.Choice(self, choices=model_labels)
+		self.choice_model.SetSelection(0 if self.discovered_models else len(model_labels) - 1)
+		self.choice_model.Bind(wx.EVT_CHOICE, self._on_model_choice)
+		row_model_pick.Add(self.choice_model, 1, wx.ALIGN_CENTER_VERTICAL)
+		root.Add(row_model_pick, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+
 		row_model = wx.BoxSizer(wx.HORIZONTAL)
-		btn_model = wx.Button(self, label='Annotator Model…', size=(150, 32))
+		btn_model = wx.Button(self, label='Browse...', size=(100, 30))
 		btn_model.Bind(wx.EVT_BUTTON, self._pick_model)
 		self.txt_model = wx.TextCtrl(self, value=self.annotator_dir)
 		self.txt_model.Bind(wx.EVT_TEXT, lambda e: setattr(self, 'annotator_dir', self.txt_model.GetValue().strip()))
 		row_model.Add(btn_model, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
 		row_model.Add(self.txt_model, 1, wx.ALIGN_CENTER_VERTICAL)
-		root.Add(row_model, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+		root.Add(row_model, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
 
 		grid = wx.FlexGridSizer(cols=2, hgap=12, vgap=10)
 		grid.AddGrowableCol(1, 1)
 
 		grid.Add(wx.StaticText(self, label='Batch size:'), 0, wx.ALIGN_CENTER_VERTICAL)
-		self._batch_counts = [25, 50, 100, None]
-		self.choice_batch = wx.Choice(self, choices=['Next 25', 'Next 50', 'Next 100', f'All Pending ({len(self.pending_paths)})'])
-		self.choice_batch.SetSelection(0 if len(self.pending_paths) > 25 else 3)
-		grid.Add(self.choice_batch, 1, wx.EXPAND)
+		self._batch_options = compute_batch_options(len(self.pending_paths))
+		batch_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.choice_batch = wx.Choice(self, choices=[lbl for lbl, _ in self._batch_options])
+		self.choice_batch.SetSelection(0)
+		self.choice_batch.Bind(wx.EVT_CHOICE, self._on_batch_choice)
+		max_p = max(1, len(self.pending_paths))
+		self.spin_custom = wx.SpinCtrl(self, min=1, max=max_p, initial=min(25, max_p), size=(86, -1))
+		self.spin_custom.Enable(self._batch_options[0][1] == -1)
+		batch_row.Add(self.choice_batch, 1, wx.EXPAND | wx.RIGHT, 8)
+		batch_row.Add(self.spin_custom, 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(batch_row, 1, wx.EXPAND)
 
 		grid.Add(wx.StaticText(self, label='Min confidence floor (%):'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self.spin_floor = wx.SpinCtrl(self, min=5, max=95, initial=25, size=(80, -1))
@@ -430,6 +503,24 @@ class AutoAnnotateDialog(wx.Dialog):
 		root.Add(btns, 0, wx.EXPAND | wx.ALL, 12)
 		self.SetSizer(root)
 
+	def _on_model_choice(self, event):
+		sel = self.choice_model.GetSelection()
+		if 0 <= sel < len(self.discovered_models):
+			self.annotator_dir = self.discovered_models[sel]['path']
+			self.txt_model.SetValue(self.annotator_dir)
+		else:
+			self._pick_model(None)
+
+	def _on_batch_choice(self, event):
+		sel = self.choice_batch.GetSelection()
+		if 0 <= sel < len(self._batch_options):
+			val = self._batch_options[sel][1]
+			self.spin_custom.Enable(val == -1)
+			if isinstance(val, int) and val > 0:
+				self.spin_custom.SetValue(min(val, max(1, len(self.pending_paths))))
+			elif val is None:
+				self.spin_custom.SetValue(max(1, len(self.pending_paths)))
+
 	def _pick_model(self, event):
 		dlg = wx.DirDialog(self, 'Select trained Annotator folder', self.annotator_dir or self.project_state.image_dir)
 		if dlg.ShowModal() == wx.ID_OK:
@@ -448,7 +539,11 @@ class AutoAnnotateDialog(wx.Dialog):
 			return
 
 		self.project_state.active_annotator_dir = self.annotator_dir
-		batch_limit = self._batch_counts[self.choice_batch.GetSelection()]
+		sel_batch = self._batch_options[self.choice_batch.GetSelection()][1]
+		if sel_batch == -1:
+			batch_limit = int(self.spin_custom.GetValue())
+		else:
+			batch_limit = sel_batch
 		targets = self.pending_paths[:batch_limit] if batch_limit is not None else self.pending_paths
 		floor = self.spin_floor.GetValue() / 100.0
 		self.selected_sort_mode = self._sort_keys[self.choice_sort.GetSelection()]

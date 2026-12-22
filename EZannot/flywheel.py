@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -26,28 +28,95 @@ FLYWHEEL_PRESETS: dict[str, dict] = {
 	'bootstrap': {
 		'label': 'Bootstrap (15-50 images)',
 		'iters_cpu': 300,
+		'iters_cpu_warm': 200,
 		'iters_cuda': 600,
+		'iters_cuda_warm': 400,
 		'aug_methods': ['horizontal flipping', 'random brightening'],
 	},
 	'refinement': {
 		'label': 'Refinement (50-200 images)',
-		'iters_cpu': 800,
-		'iters_cuda': 1500,
+		'iters_cpu': 600,
+		'iters_cpu_warm': 350,
+		'iters_cuda': 1200,
+		'iters_cuda_warm': 600,
 		'aug_methods': ['horizontal flipping', 'random brightening', 'random dimming'],
 	},
 	'final': {
 		'label': 'Final (Detector-grade)',
-		'iters_cpu': 2000,
-		'iters_cuda': 4000,
+		'iters_cpu': 1500,
+		'iters_cpu_warm': 800,
+		'iters_cuda': 3000,
+		'iters_cuda_warm': 1500,
 		'aug_methods': ['random rotation', 'horizontal flipping', 'random brightening', 'random dimming'],
 	},
 }
 
 
-def get_preset_iterations(preset_key: str, device: Optional[str] = None) -> int:
+def get_preset_iterations(preset_key: str, device: Optional[str] = None, warm_start: bool = False) -> int:
 	dev = device or compute_device(prefer_mps=False)
 	preset = FLYWHEEL_PRESETS.get(preset_key, FLYWHEEL_PRESETS['bootstrap'])
-	return int(preset['iters_cuda'] if dev == 'cuda' else preset['iters_cpu'])
+	if dev == 'cuda':
+		key = 'iters_cuda_warm' if warm_start else 'iters_cuda'
+	else:
+		key = 'iters_cpu_warm' if warm_start else 'iters_cpu'
+	return int(preset[key])
+
+
+def discover_project_models(project_dir: str, extra_dirs: Optional[list[str]] = None) -> list[dict]:
+	"""Discover trained Annotator models under <project_dir>/models plus extra_dirs, newest on top."""
+	candidates: list[str] = []
+	models_root = os.path.join(project_dir, 'models') if project_dir else ''
+	if models_root and os.path.isdir(models_root):
+		for entry in os.listdir(models_root):
+			full = os.path.join(models_root, entry)
+			if os.path.isdir(full):
+				candidates.append(full)
+	for d in (extra_dirs or []):
+		if d and os.path.isdir(d):
+			candidates.append(d)
+
+	seen_real: set[str] = set()
+	found: list[dict] = []
+	for folder in candidates:
+		real = os.path.normcase(os.path.realpath(folder))
+		if real in seen_real:
+			continue
+		params_p = os.path.join(folder, 'model_parameters.txt')
+		weights_p = os.path.join(folder, 'model_final.pth')
+		if not (os.path.isfile(params_p) and os.path.isfile(weights_p)):
+			continue
+		seen_real.add(real)
+		try:
+			with open(params_p, 'r') as f:
+				params = json.loads(f.read())
+		except Exception:
+			params = {}
+		name = os.path.basename(os.path.normpath(folder))
+		m = re.search(r'round_(\d+)$', name)
+		round_num = int(m.group(1)) if m else None
+		try:
+			mtime = float(os.path.getmtime(weights_p))
+		except OSError:
+			mtime = 0.0
+		obj_names = list(params.get('object_names') or params.get('animal_names') or [])
+		found.append({
+			'name': name,
+			'path': folder,
+			'round_num': round_num,
+			'mtime': mtime,
+			'object_names': obj_names,
+			'inferencing_framesize': int(params.get('inferencing_framesize', 640)),
+		})
+
+	found.sort(
+		key=lambda item: (
+			1 if item['round_num'] is not None else 0,
+			item['round_num'] if item['round_num'] is not None else -1,
+			item['mtime'],
+		),
+		reverse=True,
+	)
+	return found
 
 
 def prepare_training_stage(
@@ -55,6 +124,8 @@ def prepare_training_stage(
 	information: dict,
 	stage_dir: str,
 	aug_methods: Optional[list[str]] = None,
+	max_size: Optional[int] = None,
+	progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict:
 	"""Stage ONLY verified Annotated + No Subject images into stage_dir for flywheel training."""
 	annotated_names = []
@@ -85,6 +156,8 @@ def prepare_training_stage(
 		include_images=include,
 		write_source_json=False,
 		copy_images=True,
+		progress_callback=progress_callback,
+		max_size=max_size,
 	)
 	return {
 		'stage_dir': stage_dir,
@@ -183,6 +256,7 @@ class TrainWorker:
 		num_rois: int = 128,
 		black_background: int = 1,
 		inference_size: Optional[int] = None,
+		init_weights: Optional[str] = None,
 		on_progress: Optional[Callable[[dict], None]] = None,
 		on_finished: Optional[Callable[[Optional[dict], Optional[Exception]], None]] = None,
 	):
@@ -193,6 +267,7 @@ class TrainWorker:
 		self.num_rois = int(num_rois)
 		self.black_background = int(black_background)
 		self.inference_size = int(inference_size) if inference_size is not None else None
+		self.init_weights = init_weights or ''
 		self.on_progress = on_progress
 		self.on_finished = on_finished
 		self.stop_event = threading.Event()
@@ -220,35 +295,66 @@ class TrainWorker:
 				out_dir = os.path.join(models_root, f'round_{round_num}')
 
 			stage_dir = os.path.join(self.project_state.image_dir, '.ezannot_cache', f'train_stage_round_{round_num}')
-			self._emit({'phase': 'Preparing training stage…', 'iter': 0, 'max_iter': self.iterations, 'loss': None, 'elapsed': 0.0, 'eta': None})
-
-			stage = prepare_training_stage(self.project_state, self.information, stage_dir, aug_methods=self.aug_methods)
-			if self.stop_event.is_set():
-				raise TrainingCancelledError('Training cancelled by user.')
-
-			# Determine inference size from first staged image
-			sample_img = None
-			for name in sorted(os.listdir(stage_dir)):
-				if os.path.splitext(name)[1].lower() in ('.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp'):
-					sample_img = cv2.imread(os.path.join(stage_dir, name))
-					if sample_img is not None:
-						break
-			if sample_img is None:
-				raise RuntimeError('Failed to read staged training image.')
-			native_width = int(sample_img.shape[1])
 			annotator = Annotator()
+
+			# Determine inference size BEFORE staging so copies can be pre-resized once
+			native_width = None
+			for name, st in sorted(self.project_state.image_states.items()):
+				if st.status in (STATUS_ANNOTATED, STATUS_NO_SUBJECT):
+					p = os.path.join(self.project_state.image_dir, name)
+					if os.path.isfile(p):
+						im = cv2.imread(p)
+						if im is not None:
+							native_width = int(im.shape[1])
+							break
+			if native_width is None:
+				raise ValueError('Need at least 1 readable verified image before training.')
+
 			if self.inference_size is not None:
 				inference_size = min(native_width, self.inference_size)
 			else:
 				inference_size = min(native_width, 1024 if annotator.device == 'cuda' else 640)
 
+			def _stage_cb(done: int, tot: int, _fname: str):
+				if done == 0 or done == tot or done % 10 == 0:
+					self._emit({
+						'phase': f'Staging {done}/{tot} frames (resized to {inference_size}px)...',
+						'iter': 0,
+						'max_iter': self.iterations,
+						'loss': None,
+						'elapsed': time.time() - start_t,
+						'eta': None,
+					})
+
+			# Stage images ONCE (pre-resized), using fast in-memory Detectron2 augmentations instead of disk copies
+			stage = prepare_training_stage(
+				self.project_state,
+				self.information,
+				stage_dir,
+				aug_methods=[],
+				max_size=inference_size,
+				progress_callback=_stage_cb,
+			)
+			if self.stop_event.is_set():
+				raise TrainingCancelledError('Training cancelled by user.')
+
+			iter_times: deque[tuple[int, float]] = deque(maxlen=25)
+
 			def _cb(it: int, max_it: int, loss: Optional[float]):
-				elapsed = time.time() - start_t
-				eta = ((elapsed / max(1, it)) * max(0, max_it - it)) if it >= 2 else None
+				now = time.time()
+				elapsed = now - start_t
+				eta = None
+				if it >= 1:
+					iter_times.append((it, now))
+					if it >= 3 and len(iter_times) >= 2:
+						di = iter_times[-1][0] - iter_times[0][0]
+						dt = iter_times[-1][1] - iter_times[0][1]
+						if di > 0 and dt > 0:
+							eta = (dt / di) * max(0, max_it - it)
 				phase = (
-					'Downloading/loading pretrained weights…'
+					'Loading pretrained weights...'
 					if it == 0
-					else f'Training round {round_num} ({annotator.device.upper()}, {inference_size}px)…'
+					else f'Training round {round_num} ({inference_size}px)...'
 				)
 				self._emit({
 					'phase': phase,
@@ -269,6 +375,8 @@ class TrainWorker:
 				black_background=self.black_background,
 				progress_callback=_cb,
 				stop_event=self.stop_event,
+				aug_methods=self.aug_methods,
+				init_weights=self.init_weights or None,
 			)
 
 			metrics = {
@@ -277,6 +385,8 @@ class TrainWorker:
 				'annotated_images': stage['annotated_count'],
 				'no_subject_images': stage['no_subject_count'],
 				'staged_images_with_aug': stage['images_written'],
+				'in_memory_aug': self.aug_methods,
+				'warm_start_from': self.init_weights or '',
 				'iterations': self.iterations,
 				'final_loss': train_res.get('final_loss'),
 				'device': train_res.get('device'),

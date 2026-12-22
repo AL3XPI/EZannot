@@ -83,7 +83,7 @@ SORT_HIGH_CONF = 'high_conf'
 SORT_CHOICES = [
 	(SORT_DIVERSE, 'Sort: Diverse First'),
 	(SORT_FILENAME, 'Sort: Filename (Natural)'),
-	(SORT_RECENT, 'Sort: Recently Edited'),
+	(SORT_RECENT, 'Sort: Recently Edited (newest first)'),
 	(SORT_LOW_CONF, 'Sort: Lowest Conf'),
 	(SORT_HIGH_CONF, 'Sort: Highest Conf'),
 ]
@@ -2568,7 +2568,7 @@ class PanelLv2_AutoAnnotation(wx.Panel):
 		annotators = sorted([
 			i for i in os.listdir(annotator_path)
 			if os.path.isdir(os.path.join(annotator_path, i)) and i not in ('__pycache__', '__init__')
-		])
+		], key=lambda name: os.path.getmtime(os.path.join(annotator_path, name)), reverse=True)
 		annotators.append('Choose a new directory of the Annotator')
 		dlg = wx.SingleChoiceDialog(self, 'Select an Annotator', 'Select an Annotator', choices=annotators)
 		if dlg.ShowModal() == wx.ID_OK:

@@ -14,7 +14,7 @@ from skimage import exposure
 from EZannot.detectron2 import model_zoo
 from EZannot.detectron2.checkpoint import DetectionCheckpointer
 from EZannot.detectron2.config import get_cfg
-from EZannot.detectron2.data import MetadataCatalog,DatasetCatalog,build_detection_test_loader,transforms as T
+from EZannot.detectron2.data import DatasetMapper,MetadataCatalog,DatasetCatalog,build_detection_test_loader,build_detection_train_loader,transforms as T
 from EZannot.detectron2.data.datasets import register_coco_instances
 from EZannot.detectron2.engine import DefaultTrainer,DefaultPredictor
 from EZannot.detectron2.engine.train_loop import HookBase
@@ -98,6 +98,28 @@ def export_as_labgym_detector(annotator_dir, output_dir):
 
 
 
+def build_in_memory_augmentations(inference_size, aug_methods=None):
+	"""Build fast on-the-fly Detectron2 augmentations matching EZannot's preset names."""
+	augs = [T.ResizeShortestEdge([int(inference_size), int(inference_size)], int(inference_size))]
+	methods = set(aug_methods or [])
+	if 'horizontal flipping' in methods:
+		augs.append(T.RandomFlip(prob=0.5, horizontal=True, vertical=False))
+	if 'vertical flipping' in methods:
+		augs.append(T.RandomFlip(prob=0.5, horizontal=False, vertical=True))
+	has_bright = 'random brightening' in methods
+	has_dim = 'random dimming' in methods
+	if has_bright and has_dim:
+		augs.append(T.RandomApply(T.RandomBrightness(0.82, 1.18), prob=0.5))
+		augs.append(T.RandomApply(T.RandomContrast(0.85, 1.15), prob=0.5))
+	elif has_bright:
+		augs.append(T.RandomApply(T.RandomBrightness(1.0, 1.18), prob=0.5))
+	elif has_dim:
+		augs.append(T.RandomApply(T.RandomBrightness(0.82, 1.0), prob=0.5))
+	if 'random rotation' in methods:
+		augs.append(T.RandomApply(T.RandomRotation(angle=[-20, 20], expand=False), prob=0.4))
+	return augs
+
+
 class Annotator():
 
 	def __init__(self):
@@ -110,7 +132,7 @@ class Annotator():
 		self._resize_aug=None
 
 
-	def train(self,path_to_annotation,path_to_trainingimages,path_to_annotator,iteration_num,inference_size,num_rois,black_background=0,progress_callback=None,stop_event=None):
+	def train(self,path_to_annotation,path_to_trainingimages,path_to_annotator,iteration_num,inference_size,num_rois,black_background=0,progress_callback=None,stop_event=None,aug_methods=None,init_weights=None,base_lr=None):
 
 		# path_to_annotation: the path to the .json file that stores the annotations in coco format
 		# path_to_trainingimages: the folder that stores all the training images
@@ -147,15 +169,19 @@ class Annotator():
 		cfg.OUTPUT_DIR=path_to_annotator
 		cfg.DATASETS.TRAIN=('EZannot_annotator_train',)
 		cfg.DATASETS.TEST=()
-		cfg.DATALOADER.NUM_WORKERS=0 if (self.device=='cpu' or sys.platform=='darwin') else 4
-		cfg.MODEL.WEIGHTS=model_zoo.get_checkpoint_url('COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml')
+		cfg.DATALOADER.NUM_WORKERS=0 if (self.device=='cpu' or sys.platform in ('darwin','win32')) else 2
+		use_warm=bool(init_weights and os.path.isfile(init_weights))
+		cfg.MODEL.WEIGHTS=init_weights if use_warm else model_zoo.get_checkpoint_url('COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml')
 		cfg.MODEL.ROI_HEADS.BATCH_SIZE_PER_IMAGE=num_rois
 		cfg.MODEL.ROI_HEADS.NUM_CLASSES=int(len(classnames))
 		cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST=0.5
 		cfg.MODEL.DEVICE=self.device
 		cfg.SOLVER.IMS_PER_BATCH=2 if self.device=='cpu' else 4
 		cfg.SOLVER.MAX_ITER=int(iteration_num)
-		cfg.SOLVER.BASE_LR=0.001
+		if base_lr is not None:
+			cfg.SOLVER.BASE_LR=float(base_lr)
+		else:
+			cfg.SOLVER.BASE_LR=0.0005 if use_warm else 0.001
 		cfg.SOLVER.WARMUP_ITERS=int(iteration_num*0.1)
 		cfg.SOLVER.STEPS=(int(iteration_num*0.4),int(iteration_num*0.8))
 		cfg.SOLVER.GAMMA=0.5
@@ -166,7 +192,16 @@ class Annotator():
 		cfg.INPUT.MAX_SIZE_TRAIN=int(inference_size)
 		os.makedirs(cfg.OUTPUT_DIR,exist_ok=True)
 
-		trainer=DefaultTrainer(cfg)
+		if aug_methods:
+			in_mem_augs=build_in_memory_augmentations(inference_size,aug_methods)
+			class _EZannotTrainer(DefaultTrainer):
+				@classmethod
+				def build_train_loader(cls,trainer_cfg):
+					mapper=DatasetMapper(trainer_cfg,is_train=True,augmentations=in_mem_augs)
+					return build_detection_train_loader(trainer_cfg,mapper=mapper)
+			trainer=_EZannotTrainer(cfg)
+		else:
+			trainer=DefaultTrainer(cfg)
 		progress_hook=_ProgressHook(int(iteration_num),progress_callback=progress_callback,stop_event=stop_event)
 		if progress_callback is not None or stop_event is not None:
 			trainer.register_hooks([progress_hook])

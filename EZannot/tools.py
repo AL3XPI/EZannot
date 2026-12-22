@@ -692,6 +692,7 @@ def export_coco_dataset(
 	write_source_json=False,
 	copy_images=True,
 	progress_callback=None,
+	max_size=None,
 ):
 	"""Clean, atomic COCO instance-segmentation export compatible with LabGym Detectors.
 
@@ -807,6 +808,27 @@ def export_coco_dataset(
 				src_annotation_id+=1
 			src_image_id+=1
 
+		was_resized=False
+		if max_size is not None and max(image_height,image_width)>int(max_size):
+			scale=float(max_size)/float(max(image_height,image_width))
+			new_w=max(1,int(round(image_width*scale)))
+			new_h=max(1,int(round(image_height*scale)))
+			src_img=cv2.resize(src_img,(new_w,new_h),interpolation=cv2.INTER_AREA)
+			scaled_pairs=[]
+			for pts,cname in clean_pairs:
+				spts=[
+					(
+						max(0,min(new_w-1,int(round(x*scale)))),
+						max(0,min(new_h-1,int(round(y*scale)))),
+					)
+					for x,y in pts
+				]
+				if len(spts)>=3 and compute_area(spts)>0:
+					scaled_pairs.append((spts,cname))
+			clean_pairs=scaled_pairs
+			image_height,image_width=new_h,new_w
+			was_resized=True
+
 		for m in aug_list:
 			img=src_img.copy() if m!='' else src_img
 			angle=None
@@ -868,9 +890,9 @@ def export_coco_dataset(
 			out_name=f'{stem}{m}{ext}'
 			out_img_path=os.path.join(out_dir,out_name)
 			if copy_images:
-				if m=='' and same_dir:
+				if m=='' and same_dir and not was_resized:
 					pass
-				elif m=='':
+				elif m=='' and not was_resized:
 					shutil.copy2(src_path,out_img_path)
 				else:
 					cv2.imwrite(out_img_path,img)

@@ -10,15 +10,18 @@ import pytest
 from EZannot.annotator import (
 	TrainingCancelledError,
 	_ProgressHook,
+	build_in_memory_augmentations,
 	export_as_labgym_detector,
 )
 from EZannot.flywheel import (
 	AutoAnnotateWorker,
 	FLYWHEEL_PRESETS,
+	discover_project_models,
 	get_preset_iterations,
 	prepare_training_stage,
 	validate_coco_for_labgym,
 )
+from EZannot.gui_flywheel import compute_batch_options
 from EZannot.project_state import (
 	STATUS_AI_SUGGESTED,
 	STATUS_ANNOTATED,
@@ -218,4 +221,49 @@ def test_ensure_ssl_certificates_sets_certifi_when_missing(monkeypatch):
 	assert os.environ.get('REQUESTS_CA_BUNDLE') == ca
 	ctx = ssl.create_default_context()
 	assert ctx.cert_store_stats()['x509_ca'] > 0
+
+
+def test_build_in_memory_augmentations_applies_to_uint8_image():
+	from EZannot.detectron2.data import transforms as T
+
+	augs = build_in_memory_augmentations(
+		640,
+		['horizontal flipping', 'random brightening', 'random dimming', 'random rotation'],
+	)
+	assert len(augs) == 5
+	aug_list = T.AugmentationList(augs)
+	img = np.full((360, 640, 3), 128, dtype=np.uint8)
+	aug_input = T.AugInput(img)
+	tfms = aug_list(aug_input)
+	assert aug_input.image.dtype == np.uint8
+	assert aug_input.image.shape[:2] == (360, 640)
+	assert tfms is not None
+
+
+def test_discover_project_models_newest_first(tmp_path):
+	models_dir = tmp_path / 'models'
+	for name in ('round_1', 'round_3', 'round_2'):
+		d = models_dir / name
+		d.mkdir(parents=True)
+		(d / 'model_final.pth').write_bytes(b'w')
+		(d / 'model_parameters.txt').write_text(json.dumps({'object_names': ['punch'], 'inferencing_framesize': 640}))
+
+	found = discover_project_models(str(tmp_path))
+	assert [m['name'] for m in found] == ['round_3', 'round_2', 'round_1']
+	assert found[0]['object_names'] == ['punch']
+
+
+def test_warm_start_iterations_and_batch_options():
+	assert get_preset_iterations('refinement', 'cpu', warm_start=True) < get_preset_iterations('refinement', 'cpu', warm_start=False)
+	assert get_preset_iterations('final', 'cuda', warm_start=True) < get_preset_iterations('final', 'cuda', warm_start=False)
+
+	opts = compute_batch_options(200)
+	labels = [lbl for lbl, _ in opts]
+	values = [val for _, val in opts]
+	assert 'Next 25' in labels and 'Next 50' in labels and 'Next 100' in labels
+	assert '10% of Pending (20)' in labels
+	assert '25% of Pending (50)' in labels
+	assert '50% of Pending (100)' in labels
+	assert 'All Pending (200)' in labels and None in values
+	assert 'Custom...' in labels and -1 in values
 

@@ -376,7 +376,7 @@ class PanelLv2_TestAnnotators(wx.Panel):
 			annotators.remove('__init__')
 		if '__init__.py' in annotators:
 			annotators.remove('__init__.py')
-		annotators.sort()
+		annotators.sort(key=lambda name: os.path.getmtime(os.path.join(self.annotator_path, name)), reverse=True)
 
 		dialog=wx.SingleChoiceDialog(self,message='Select a Annotator to test',caption='Test a Annotator',choices=annotators)
 		if dialog.ShowModal()==wx.ID_OK:
@@ -442,7 +442,7 @@ class PanelLv2_TestAnnotators(wx.Panel):
 			annotators.remove('__init__')
 		if '__init__.py' in annotators:
 			annotators.remove('__init__.py')
-		annotators.sort()
+		annotators.sort(key=lambda name: os.path.getmtime(os.path.join(self.annotator_path, name)), reverse=True)
 
 		dialog=wx.SingleChoiceDialog(self,message='Select a Annotator to delete',caption='Delete a Annotator',choices=annotators)
 		if dialog.ShowModal()==wx.ID_OK:

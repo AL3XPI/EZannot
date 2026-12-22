@@ -159,3 +159,31 @@ def test_export_coco_dataset_with_augmentation(tmp_path):
 	)
 	assert summary['images_written'] == 2
 	assert summary['annotations_written'] == 2
+
+
+def test_export_coco_dataset_max_size_resizes_and_scales_polygons(tmp_path):
+	img_dir = tmp_path / 'src'
+	out_dir = tmp_path / 'out'
+	img_dir.mkdir()
+	_write_img(img_dir / 'big.jpg', w=200, h=100)
+	information = {
+		'big.jpg': {'polygons': [[(20, 10), (120, 10), (120, 90), (20, 90)]], 'class_names': ['punch']},
+	}
+	summary = export_coco_dataset(
+		str(img_dir),
+		information,
+		str(out_dir),
+		{'punch': (46, 204, 113)},
+		aug_methods=[],
+		include_images=['big.jpg'],
+		max_size=100,
+	)
+	assert summary['images_written'] == 1
+	resized = cv2.imread(str(out_dir / 'big.jpg'))
+	assert resized.shape[1] == 100 and resized.shape[0] == 50
+	coco = json.loads((out_dir / 'annotations.json').read_text())
+	assert coco['images'][0]['width'] == 100 and coco['images'][0]['height'] == 50
+	seg = coco['annotations'][0]['segmentation'][0]
+	assert seg == [10, 5, 60, 5, 60, 45, 10, 45]
+	assert coco['annotations'][0]['bbox'] == [10, 5, 50, 40]
+	assert coco['annotations'][0]['area'] == 2000.0
