@@ -24,19 +24,19 @@ from .tools import compute_area, compute_device, export_coco_dataset, normalize_
 
 FLYWHEEL_PRESETS: dict[str, dict] = {
 	'bootstrap': {
-		'label': 'Bootstrap (fast initial round, 15–50 images)',
+		'label': 'Bootstrap (15-50 images)',
 		'iters_cpu': 300,
 		'iters_cuda': 600,
 		'aug_methods': ['horizontal flipping', 'random brightening'],
 	},
 	'refinement': {
-		'label': 'Refinement (50–200 images)',
+		'label': 'Refinement (50-200 images)',
 		'iters_cpu': 800,
 		'iters_cuda': 1500,
 		'aug_methods': ['horizontal flipping', 'random brightening', 'random dimming'],
 	},
 	'final': {
-		'label': 'Final Detector-Grade',
+		'label': 'Final (Detector-grade)',
 		'iters_cpu': 2000,
 		'iters_cuda': 4000,
 		'aug_methods': ['random rotation', 'horizontal flipping', 'random brightening', 'random dimming'],
@@ -302,6 +302,7 @@ class AutoAnnotateWorker:
 		image_paths: list[str],
 		score_floor: float = 0.25,
 		epsilon_ratio: float = 0.005,
+		max_counts: Optional[dict[str, int]] = None,
 		annotator_factory: Optional[Callable[[], Annotator]] = None,
 		on_progress: Optional[Callable[[int, int, str], None]] = None,
 		on_finished: Optional[Callable[[Optional[dict], Optional[Exception]], None]] = None,
@@ -310,6 +311,7 @@ class AutoAnnotateWorker:
 		self.image_paths = list(image_paths)
 		self.score_floor = float(score_floor)
 		self.epsilon_ratio = float(epsilon_ratio)
+		self.max_counts = dict(max_counts) if max_counts else {}
 		self.annotator_factory = annotator_factory or Annotator
 		self.on_progress = on_progress
 		self.on_finished = on_finished
@@ -349,6 +351,7 @@ class AutoAnnotateWorker:
 				object_kinds=object_kinds,
 				detection_threshold=self.score_floor,
 				epsilon_ratio=self.epsilon_ratio,
+				max_counts=self.max_counts,
 			)
 			results[name] = {
 				'polygons': [p['polygon'] for p in preds],

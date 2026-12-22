@@ -16,13 +16,16 @@ from EZannot.editor_history import (
 	snapshot_image_payload,
 )
 from EZannot.gui_annotating import (
+	SORT_FILENAME,
 	SORT_HIGH_CONF,
 	SORT_LOW_CONF,
+	SORT_RECENT,
 	filter_predictions_by_threshold,
 	matches_class_count_filter,
 	sort_queue_paths,
 )
-from EZannot.project_state import ImageState, STATUS_AI_SUGGESTED
+from EZannot.editor_sidebar import clamp_count_range
+from EZannot.project_state import ImageState, STATUS_AI_SUGGESTED, STATUS_ANNOTATED
 from EZannot.sam2_service import SAM2Service
 
 
@@ -182,3 +185,19 @@ def test_canvas_defers_fit_until_real_size(tmp_path):
 	assert 0.45 < canvas.scale < 0.60
 	frame.Destroy()
 	_ = app
+
+
+def test_sort_recent_natural_and_clamp_count_range():
+	states = {
+		'f2.jpg': ImageState(status=STATUS_ANNOTATED, updated_at='2026-12-20T09:00:00+00:00'),
+		'f10.jpg': ImageState(status=STATUS_ANNOTATED, updated_at='2026-12-20T12:00:00+00:00'),
+		'f1.jpg': ImageState(status=STATUS_ANNOTATED, updated_at=''),
+	}
+	paths = ['/x/f10.jpg', '/x/f2.jpg', '/x/f1.jpg']
+	assert [os.path.basename(p) for p in sort_queue_paths(paths, states, SORT_FILENAME)] == ['f1.jpg', 'f2.jpg', 'f10.jpg']
+	assert [os.path.basename(p) for p in sort_queue_paths(paths, states, SORT_RECENT)] == ['f10.jpg', 'f2.jpg', 'f1.jpg']
+
+	assert clamp_count_range(0, 1) == (0, 1)
+	assert clamp_count_range(3, 1) == (3, 3)
+	assert clamp_count_range(-2, None) == (0, None)
+	assert clamp_count_range(2, 50, limit=10) == (2, 10)

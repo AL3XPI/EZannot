@@ -430,7 +430,7 @@ class AnnotationCanvas(wx.Panel):
 				xs = [p[0] for p in dpts]
 				ys = [p[1] for p in dpts]
 				lx, ly = self.image_to_canvas(min(xs), min(ys))
-				badge = f'Draft ({int(round(self.draft_mask_score * 100))}%) — Enter to commit'
+				badge = f'Draft ({int(round(self.draft_mask_score * 100))}%) - Enter to commit'
 				gc.SetFont(wx.Font(wx.FontInfo(10).Bold()), wx.Colour(255, 255, 255))
 				tw, th = gc.GetTextExtent(badge)
 				by = max(6.0, ly - th - 8.0)

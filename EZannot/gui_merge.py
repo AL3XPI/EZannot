@@ -652,7 +652,7 @@ class PanelLv2_MergeDatasets(wx.Panel):
 				'     with annotations drawn on both images.\n'
 				'  3. Press Keep Left (A) or Keep Right (B) for each file\n'
 				'     (or use ←/A and →/B keys). Prev/Next to revisit.\n'
-				'  4. After every collision is decided, click Done — then merge runs.\n\n'
+				'  4. After every collision is decided, click Done, then merge runs.\n\n'
 				'Cancel anytime to abort without writing the merge.\n\n'
 				'Continue to color picker and review?',
 				'Review collisions',

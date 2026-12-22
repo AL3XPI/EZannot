@@ -3,7 +3,7 @@ import wx
 import wx.aui
 import wx.lib.agw.hyperlink as hl
 from EZannot import __version__
-from .project_state import RecentProjectsStore
+from .project_state import RecentProjectsStore, reset_project_folder
 
 
 HOME_TAB_TITLE='Welcome'
@@ -59,7 +59,7 @@ class InitialPanel(wx.Panel):
 		self.text_welcome.SetFont(title_font)
 		header.Add(self.text_welcome,0,wx.ALIGN_CENTER|wx.TOP,18)
 
-		subtitle=wx.StaticText(panel,label='Fast, crash-safe, active-learning annotation companion for LabGym',style=wx.ALIGN_CENTER)
+		subtitle=wx.StaticText(panel,label='LabGym companion for image annotation and Detector training',style=wx.ALIGN_CENTER)
 		header.Add(subtitle,0,wx.ALIGN_CENTER|wx.TOP,4)
 
 		links=wx.BoxSizer(wx.HORIZONTAL)
@@ -73,7 +73,7 @@ class InitialPanel(wx.Panel):
 		root.Add(header,0,wx.EXPAND|wx.LEFT|wx.RIGHT,20)
 
 		# Recent Projects section
-		recent_box=wx.StaticBox(panel,label='Recent Projects (auto-saved — pick up right where you left off)')
+		recent_box=wx.StaticBox(panel,label='Recent Projects (auto-saved)')
 		recent_sizer=wx.StaticBoxSizer(recent_box,wx.VERTICAL)
 
 		self.recent_list=wx.ListCtrl(panel,style=wx.LC_REPORT|wx.LC_SINGLE_SEL|wx.BORDER_SUNKEN)
@@ -101,10 +101,19 @@ class InitialPanel(wx.Panel):
 		self.btn_remove_recent.Bind(wx.EVT_BUTTON,self.on_remove_recent)
 		self.btn_remove_recent.Enable(False)
 
+		self.btn_reset_recent=wx.Button(panel,label='Reset Project...',size=(130,34))
+		self.btn_reset_recent.Bind(wx.EVT_BUTTON,self.on_reset_recent)
+		self.btn_reset_recent.Enable(False)
+
+		btn_clean_missing=wx.Button(panel,label='Clean Missing',size=(120,34))
+		btn_clean_missing.Bind(wx.EVT_BUTTON,self.on_clean_missing)
+
 		recent_actions.Add(self.btn_resume,0,wx.RIGHT,8)
 		recent_actions.Add(btn_open,0,wx.RIGHT,8)
 		recent_actions.Add(btn_new,0,wx.RIGHT,8)
 		recent_actions.AddStretchSpacer(1)
+		recent_actions.Add(btn_clean_missing,0,wx.RIGHT,8)
+		recent_actions.Add(self.btn_reset_recent,0,wx.RIGHT,8)
 		recent_actions.Add(self.btn_remove_recent,0)
 		recent_sizer.Add(recent_actions,0,wx.EXPAND|wx.LEFT|wx.RIGHT|wx.BOTTOM,8)
 
@@ -149,17 +158,22 @@ class InitialPanel(wx.Panel):
 			ai=int(entry.get('ai_suggested',0))
 			ns=int(entry.get('no_subject',0))
 			tot=int(entry.get('total',0))
-			progress=f'{ann} labeled • {ns} empty'
-			if ai>0:
-				progress+=f' • {ai} AI'
-			if tot>0:
-				progress+=f' / {tot}'
-			updated=str(entry.get('updated_at') or '').replace('T',' ').replace('Z','')
 			folder=str(entry.get('image_dir') or '')
+			if not folder or not os.path.isdir(folder):
+				progress='[Folder missing]'
+			else:
+				progress=f'{ann} labeled, {ns} empty'
+				if ai>0:
+					progress+=f', {ai} AI'
+				if tot>0:
+					progress+=f' / {tot}'
+			updated=str(entry.get('updated_at') or '').replace('T',' ').replace('Z','')
 			row=self.recent_list.InsertItem(idx,name)
 			self.recent_list.SetItem(row,1,progress)
 			self.recent_list.SetItem(row,2,updated)
 			self.recent_list.SetItem(row,3,folder)
+			if not folder or not os.path.isdir(folder):
+				self.recent_list.SetItemTextColour(row,wx.Colour(231,76,60))
 		if self._recent_entries:
 			self.recent_list.Select(0)
 		self.on_recent_selection_changed(None)
@@ -169,8 +183,58 @@ class InitialPanel(wx.Panel):
 
 		sel=self.recent_list.GetFirstSelected()
 		has_sel=sel!=wx.NOT_FOUND and 0<=sel<len(self._recent_entries)
-		self.btn_resume.Enable(has_sel)
+		folder_exists=False
+		if has_sel:
+			folder=str(self._recent_entries[sel].get('image_dir') or '')
+			folder_exists=bool(folder and os.path.isdir(folder))
+		self.btn_resume.Enable(has_sel and folder_exists)
+		self.btn_reset_recent.Enable(has_sel and folder_exists)
 		self.btn_remove_recent.Enable(has_sel)
+
+
+	def on_clean_missing(self,event):
+
+		removed=self.recent_store.prune_missing()
+		self.refresh_recent_projects()
+		if removed>0:
+			wx.MessageBox(f'Removed {removed} missing project entr{"y" if removed==1 else "ies"}.','Cleaned',wx.OK|wx.ICON_INFORMATION)
+		else:
+			wx.MessageBox('All listed project folders exist.','Nothing to Clean',wx.OK|wx.ICON_INFORMATION)
+
+
+	def on_reset_recent(self,event):
+
+		sel=self.recent_list.GetFirstSelected()
+		if sel==wx.NOT_FOUND or sel<0 or sel>=len(self._recent_entries):
+			return
+		folder=str(self._recent_entries[sel].get('image_dir') or '')
+		if not folder or not os.path.isdir(folder):
+			return
+		dlg=wx.Dialog(self,title='Reset Project',size=(440,220))
+		s=wx.BoxSizer(wx.VERTICAL)
+		txt=wx.StaticText(
+			dlg,
+			label=(
+				f'Reset EZannot project metadata in:\n{folder}\n\n'
+				'Removes .ezannot_project.json, draft annotations, and caches.\n'
+				'Your images and exported annotations.json are NOT deleted.'
+			),
+		)
+		txt.Wrap(400)
+		s.Add(txt,0,wx.ALL,14)
+		chk_models=wx.CheckBox(dlg,label='Also delete trained models/ folder')
+		s.Add(chk_models,0,wx.LEFT|wx.RIGHT,14)
+		row=wx.BoxSizer(wx.HORIZONTAL)
+		row.AddStretchSpacer(1)
+		row.Add(wx.Button(dlg,wx.ID_OK,label='Reset'),0,wx.RIGHT,8)
+		row.Add(wx.Button(dlg,wx.ID_CANCEL,label='Cancel'),0)
+		s.Add(row,0,wx.EXPAND|wx.ALL,14)
+		dlg.SetSizer(s)
+		dlg.CentreOnParent()
+		if dlg.ShowModal()==wx.ID_OK:
+			reset_project_folder(folder,delete_models=chk_models.GetValue())
+			self.refresh_recent_projects()
+		dlg.Destroy()
 
 
 	def _open_folder(self,folder):

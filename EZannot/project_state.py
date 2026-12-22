@@ -100,9 +100,17 @@ def _read_json_with_backup(path: str) -> tuple[Optional[dict], bool]:
 class ClassSpec:
 	name: str
 	color: tuple[int, int, int] = (46, 204, 113)
+	min_count: int = 0
+	max_count: Optional[int] = None
 
 	def to_dict(self) -> dict:
-		return {'name': self.name, 'color': [int(c) for c in self.color[:3]]}
+		d: dict = {
+			'name': self.name,
+			'color': [int(c) for c in self.color[:3]],
+			'min_count': max(0, int(self.min_count)),
+		}
+		d['max_count'] = int(self.max_count) if self.max_count is not None else None
+		return d
 
 	@classmethod
 	def from_dict(cls, data: dict, fallback_idx: int = 0) -> 'ClassSpec':
@@ -112,7 +120,26 @@ class ClassSpec:
 			color = (int(raw_color[0]), int(raw_color[1]), int(raw_color[2]))
 		else:
 			color = default_color_for_index(fallback_idx)
-		return cls(name=name, color=color)
+		try:
+			min_c = max(0, int(data.get('min_count', 0) or 0))
+		except (TypeError, ValueError):
+			min_c = 0
+		raw_max = data.get('max_count', None)
+		max_c: Optional[int]
+		if raw_max is None:
+			max_c = None
+		else:
+			try:
+				max_c = max(min_c, int(raw_max))
+			except (TypeError, ValueError):
+				max_c = None
+		return cls(name=name, color=color, min_count=min_c, max_count=max_c)
+
+	def count_range_label(self) -> str:
+		if self.min_count == 0 and self.max_count is None:
+			return ''
+		hi = 'any' if self.max_count is None else str(self.max_count)
+		return f'{self.min_count}-{hi}'
 
 
 @dataclass
@@ -121,6 +148,7 @@ class ImageState:
 	source: str = 'human'
 	confidences: list[float] = field(default_factory=list)
 	notes: str = ''
+	updated_at: str = ''
 
 	def to_dict(self) -> dict:
 		return {
@@ -128,6 +156,7 @@ class ImageState:
 			'source': self.source,
 			'confidences': [float(c) for c in self.confidences],
 			'notes': self.notes,
+			'updated_at': self.updated_at,
 		}
 
 	@classmethod
@@ -147,6 +176,7 @@ class ImageState:
 			source=str(data.get('source', 'human')),
 			confidences=confs,
 			notes=str(data.get('notes', '')),
+			updated_at=str(data.get('updated_at', '') or ''),
 		)
 
 	def min_confidence(self) -> Optional[float]:
@@ -210,6 +240,67 @@ class ProjectState:
 		)
 		self.classes.append(spec)
 		return spec
+
+	def get_class(self, name: str) -> Optional[ClassSpec]:
+		for spec in self.classes:
+			if spec.name == name:
+				return spec
+		return None
+
+	def class_max_counts(self) -> dict[str, int]:
+		return {c.name: int(c.max_count) for c in self.classes if c.name and c.max_count is not None}
+
+	def rename_class(self, old_name: str, new_name: str, information: Optional[dict] = None) -> bool:
+		cleaned = str(new_name).strip()
+		if not cleaned or old_name == cleaned:
+			return False
+		if any(c.name == cleaned for c in self.classes):
+			raise ValueError(f'Class "{cleaned}" already exists.')
+		target = self.get_class(old_name)
+		if target is None:
+			return False
+		target.name = cleaned
+		if information is not None:
+			for rec in information.values():
+				cls_names = rec.get('class_names')
+				if isinstance(cls_names, list):
+					rec['class_names'] = [cleaned if c == old_name else c for c in cls_names]
+		return True
+
+	def delete_class(self, name: str, information: Optional[dict] = None, delete_polygons: bool = True) -> int:
+		if len(self.classes) <= 1:
+			raise ValueError('Cannot delete the last remaining class.')
+		if not any(c.name == name for c in self.classes):
+			return 0
+		self.classes = [c for c in self.classes if c.name != name]
+		removed_polys = 0
+		if delete_polygons and information is not None:
+			for img_name, rec in information.items():
+				polys = rec.get('polygons') or []
+				cls_names = rec.get('class_names') or []
+				confs = rec.get('confidences') or []
+				new_p, new_c, new_s = [], [], []
+				changed = False
+				for i, (poly, cname) in enumerate(zip(polys, cls_names)):
+					if cname == name:
+						removed_polys += 1
+						changed = True
+						continue
+					new_p.append(poly)
+					new_c.append(cname)
+					if i < len(confs):
+						new_s.append(confs[i])
+				if changed:
+					rec['polygons'] = new_p
+					rec['class_names'] = new_c
+					if confs:
+						rec['confidences'] = new_s
+					st = self.image_states.get(img_name)
+					if st is not None:
+						st.confidences = list(new_s)
+						if not new_p and st.status in (STATUS_ANNOTATED, STATUS_AI_SUGGESTED):
+							st.status = STATUS_PENDING
+		return removed_polys
 
 	def ensure_image_state(self, image_name: str) -> ImageState:
 		if image_name not in self.image_states:
@@ -478,12 +569,50 @@ class RecentProjectsStore:
 		self.save()
 
 	def remove_project(self, image_dir: str) -> None:
-		target = os.path.realpath(image_dir)
+		target = os.path.normcase(os.path.realpath(image_dir))
 		self.recent_projects = [
 			r for r in self.recent_projects
-			if os.path.realpath(str(r.get('image_dir', ''))) != target
+			if os.path.normcase(os.path.realpath(str(r.get('image_dir', '')))) != target
 		]
 		self.save()
+
+	def prune_missing(self) -> int:
+		before = len(self.recent_projects)
+		self.recent_projects = [
+			r for r in self.recent_projects
+			if r.get('image_dir') and os.path.isdir(str(r.get('image_dir')))
+		]
+		removed = before - len(self.recent_projects)
+		if removed > 0:
+			self.save()
+		return removed
+
+
+def reset_project_folder(folder: str, delete_models: bool = False) -> dict:
+	"""Reset EZannot project metadata and caches in folder WITHOUT deleting any image files or annotations.json."""
+	removed: list[str] = []
+	if folder and os.path.isdir(folder):
+		for rel in (
+			PROJECT_FILENAME,
+			PROJECT_FILENAME + '.bak',
+			DRAFT_ANNOTATIONS_FILENAME,
+			DRAFT_ANNOTATIONS_FILENAME + '.bak',
+		):
+			p = os.path.join(folder, rel)
+			if os.path.isfile(p):
+				os.remove(p)
+				removed.append(p)
+		cache_dir = os.path.join(folder, '.ezannot_cache')
+		if os.path.isdir(cache_dir):
+			shutil.rmtree(cache_dir)
+			removed.append(cache_dir)
+		if delete_models:
+			models_dir = os.path.join(folder, 'models')
+			if os.path.isdir(models_dir):
+				shutil.rmtree(models_dir)
+				removed.append(models_dir)
+	RecentProjectsStore().remove_project(folder)
+	return {'folder': folder, 'removed': removed}
 
 
 def _find_pt_and_yaml(folder: str) -> tuple[Optional[str], Optional[str]]:

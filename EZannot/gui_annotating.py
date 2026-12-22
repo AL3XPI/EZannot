@@ -6,6 +6,8 @@ import copy
 import json
 import os
 import random
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -17,6 +19,7 @@ import wx
 from screeninfo import get_monitors
 
 from .annotator import AutoAnnotation
+from .diversity import compute_diverse_order, natural_sort_key
 from .editor_canvas import (
 	TOOL_EDIT,
 	TOOL_POLYGON,
@@ -30,9 +33,11 @@ from .editor_history import (
 	apply_image_payload,
 	snapshot_image_payload,
 )
-from .editor_sidebar import EditorSidebar
+from .editor_sidebar import ClassEditDialog, EditorSidebar
 from .gui_merge import PanelLv2_MergeDatasets
 from .project_state import (
+	DRAFT_ANNOTATIONS_FILENAME,
+	PROJECT_FILENAME,
 	STATUS_AI_SUGGESTED,
 	STATUS_ANNOTATED,
 	STATUS_LABELS,
@@ -47,6 +52,8 @@ from .project_state import (
 	is_valid_sam2_checkpoint,
 	project_exists,
 	reconcile_images,
+	reset_project_folder,
+	utc_now_iso,
 )
 from .sam2_service import SAM2Service
 from .tools import (
@@ -67,14 +74,18 @@ QUEUE_ORDER = (
 	STATUS_NO_SUBJECT,
 )
 
+SORT_DIVERSE = 'diverse'
 SORT_FILENAME = 'filename'
+SORT_RECENT = 'recent'
 SORT_LOW_CONF = 'low_conf'
 SORT_HIGH_CONF = 'high_conf'
 
 SORT_CHOICES = [
-	(SORT_FILENAME, 'Sort: Filename'),
-	(SORT_LOW_CONF, 'Sort: Lowest Conf (Hardest)'),
-	(SORT_HIGH_CONF, 'Sort: Highest Conf (Fastest)'),
+	(SORT_DIVERSE, 'Sort: Diverse First'),
+	(SORT_FILENAME, 'Sort: Filename (Natural)'),
+	(SORT_RECENT, 'Sort: Recently Edited'),
+	(SORT_LOW_CONF, 'Sort: Lowest Conf'),
+	(SORT_HIGH_CONF, 'Sort: Highest Conf'),
 ]
 
 FILENAME_INFO_TEXT = (
@@ -109,10 +120,10 @@ MANUAL_ANNOTATION_HELP_TEXT = (
 	'.ezannot_project.json and .ezannot_draft_annotations.json.\n'
 	'Close anytime and click Resume on the Welcome tab to continue!\n'
 	'\nTOOLS\n'
-	'• S — SAM2 Click: Left-click (+ include), Right-click (− exclude)\n'
-	'• B — SAM2 Box: Drag a bounding box for 1-gesture segmentation\n'
-	'• P — Manual Polygon: Left-click corners, Right-click undo, Double-click finish\n'
-	'• V / Shift — Edit Vertices: Drag points live, Double-click edge to add, Alt/Right-click point to delete\n'
+	'• S - SAM2 Click: Left-click (+ include), Right-click (- exclude)\n'
+	'• B - SAM2 Box: Drag a bounding box for 1-gesture segmentation\n'
+	'• P - Manual Polygon: Left-click corners, Right-click undo, Double-click finish\n'
+	'• V / Shift - Edit Vertices: Drag points live, Double-click edge to add, Alt/Right-click point to delete\n'
 	'\nINSTANT LABELING (NO POPUPS)\n'
 	'• 1–9: Switch active class (or reclassify the selected object)\n'
 	'• Enter / C: Commit draft polygon immediately using active class\n'
@@ -181,10 +192,34 @@ def sort_queue_paths(
 	paths: list[str],
 	image_states: dict[str, ImageState],
 	sort_mode: str = SORT_FILENAME,
+	diverse_rank: Optional[dict[str, int]] = None,
 ) -> list[str]:
-	"""Sort queue paths by filename, lowest confidence first, or highest confidence first."""
+	"""Sort queue paths by visual diversity, natural filename, recency, or confidence."""
+	if sort_mode == SORT_DIVERSE:
+		if diverse_rank:
+			return sorted(
+				paths,
+				key=lambda p: (diverse_rank.get(os.path.basename(p), 10**9), natural_sort_key(p)),
+			)
+		return sorted(paths, key=natural_sort_key)
+
 	if sort_mode == SORT_FILENAME:
-		return sorted(paths, key=lambda p: os.path.basename(p).lower())
+		return sorted(paths, key=natural_sort_key)
+
+	if sort_mode == SORT_RECENT:
+		with_ts = []
+		without_ts = []
+		for p in paths:
+			name = os.path.basename(p)
+			st = image_states.get(name)
+			ts = (st.updated_at or '') if st is not None else ''
+			if ts:
+				with_ts.append((ts, p))
+			else:
+				without_ts.append(p)
+		with_ts.sort(key=lambda item: item[0], reverse=True)
+		without_ts.sort(key=natural_sort_key)
+		return [p for _, p in with_ts] + without_ts
 
 	def conf_key(path: str):
 		name = os.path.basename(path)
@@ -192,11 +227,11 @@ def sort_queue_paths(
 		min_c = st.min_confidence() if st is not None else None
 		if sort_mode == SORT_LOW_CONF:
 			# Lowest confidence first; empty/no-score images at end
-			return (1 if min_c is None else 0, min_c if min_c is not None else 2.0, name.lower())
+			return (1 if min_c is None else 0, min_c if min_c is not None else 2.0, natural_sort_key(name))
 		if sort_mode == SORT_HIGH_CONF:
 			# Highest confidence first; empty/no-score images at end
-			return (1 if min_c is None else 0, -(min_c if min_c is not None else -1.0), name.lower())
-		return (0, 0.0, name.lower())
+			return (1 if min_c is None else 0, -(min_c if min_c is not None else -1.0), natural_sort_key(name))
+		return (0, 0.0, natural_sort_key(name))
 
 	return sorted(paths, key=conf_key)
 
@@ -584,6 +619,108 @@ class PanelLv1_AnnotationModule(wx.Panel):
 		open_or_select_page(self.notebook, 'Image Sampler', lambda: PanelLv2_ImageSampler(self.notebook))
 
 
+def _confirm_and_reset_project(parent, folder: str) -> bool:
+	"""Confirm and reset EZannot metadata in folder while keeping images and exported annotations.json."""
+	if not folder or not os.path.isdir(folder):
+		wx.MessageBox(f'Folder not found:\n{folder}', 'Missing Folder', wx.OK | wx.ICON_ERROR)
+		return False
+	dlg = wx.Dialog(parent, title='Reset Project', size=(460, 220))
+	s = wx.BoxSizer(wx.VERTICAL)
+	msg = wx.StaticText(
+		dlg,
+		label=(
+			f'Reset EZannot saved state for:\n{folder}\n\n'
+			'This deletes .ezannot_project.json, .ezannot_draft_annotations.json, '
+			'and .ezannot_cache/.\nYour images and exported annotations.json are kept.'
+		),
+	)
+	msg.Wrap(420)
+	s.Add(msg, 0, wx.ALL, 14)
+	chk_models = wx.CheckBox(dlg, label='Also delete trained models/ folder')
+	s.Add(chk_models, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+	btns = wx.BoxSizer(wx.HORIZONTAL)
+	btns.AddStretchSpacer(1)
+	btn_ok = wx.Button(dlg, wx.ID_OK, label='Reset Project')
+	btns.Add(btn_ok, 0, wx.RIGHT, 8)
+	btns.Add(wx.Button(dlg, wx.ID_CANCEL, label='Cancel'), 0)
+	s.Add(btns, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+	dlg.SetSizer(s)
+	dlg.CentreOnParent()
+	res = dlg.ShowModal()
+	del_models = chk_models.GetValue()
+	dlg.Destroy()
+	if res != wx.ID_OK:
+		return False
+	reset_project_folder(folder, delete_models=del_models)
+	return True
+
+
+class ProjectInfoDialog(wx.Dialog):
+	"""Show where EZannot stores project files with shortcuts to open the folder or reset state."""
+
+	def __init__(self, parent, project_state: ProjectState):
+		super().__init__(parent, title='Project Storage & Reset', size=(560, 320))
+		self.project_state = project_state
+		self.did_reset = False
+		folder = project_state.image_dir
+		recent_path = RecentProjectsStore().config_path
+
+		root = wx.BoxSizer(wx.VERTICAL)
+		intro = wx.StaticText(self, label='Project files stored for this dataset:')
+		f = intro.GetFont()
+		f.SetWeight(wx.FONTWEIGHT_BOLD)
+		intro.SetFont(f)
+		root.Add(intro, 0, wx.ALL, 12)
+
+		info_lines = [
+			f'Project folder:\n  {folder}',
+			f'State file:\n  {os.path.join(folder, PROJECT_FILENAME)}',
+			f'Draft annotations:\n  {os.path.join(folder, DRAFT_ANNOTATIONS_FILENAME)}',
+			f'Trained models:\n  {os.path.join(folder, "models")}',
+			f'Diversity cache:\n  {os.path.join(folder, ".ezannot_cache")}',
+			f'Recent projects list:\n  {recent_path}',
+		]
+		txt = wx.TextCtrl(
+			self,
+			value='\n\n'.join(info_lines),
+			style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
+		)
+		root.Add(txt, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+
+		btns = wx.BoxSizer(wx.HORIZONTAL)
+		btn_open = wx.Button(self, label='Open in Finder' if sys.platform == 'darwin' else 'Open Folder')
+		btn_open.Bind(wx.EVT_BUTTON, self._on_open_folder)
+		btn_reset = wx.Button(self, label='Reset Project...')
+		btn_reset.Bind(wx.EVT_BUTTON, self._on_reset)
+		btns.Add(btn_open, 0, wx.RIGHT, 8)
+		btns.Add(btn_reset, 0)
+		btns.AddStretchSpacer(1)
+		btns.Add(wx.Button(self, wx.ID_CLOSE, label='Close'), 0)
+		root.Add(btns, 0, wx.EXPAND | wx.ALL, 12)
+
+		self.SetSizer(root)
+		self.CentreOnParent()
+
+	def _on_open_folder(self, event):
+		folder = self.project_state.image_dir
+		if not folder or not os.path.isdir(folder):
+			return
+		try:
+			if sys.platform == 'darwin':
+				subprocess.Popen(['open', folder])
+			elif sys.platform == 'win32':
+				os.startfile(folder)
+			else:
+				subprocess.Popen(['xdg-open', folder])
+		except Exception as exc:
+			wx.MessageBox(f'Could not open folder:\n{exc}', 'Error', wx.OK | wx.ICON_ERROR)
+
+	def _on_reset(self, event):
+		if _confirm_and_reset_project(self, self.project_state.image_dir):
+			self.did_reset = True
+			self.EndModal(wx.ID_OK)
+
+
 class PanelLv2_ProjectSetup(wx.Panel):
 	"""Streamlined single-screen project setup with auto-detection of existing state & SAM2 models."""
 
@@ -627,14 +764,14 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		grid.Add(wx.StaticText(self, label='Project Name:'), 0, wx.ALIGN_CENTER_VERTICAL | wx.ALIGN_RIGHT)
 		self.txt_proj_name = wx.TextCtrl(self)
 		grid.Add(self.txt_proj_name, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL)
-		grid.Add(wx.StaticText(self, label='Auto-saved locally'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label=''), 0, wx.ALIGN_CENTER_VERTICAL)
 
 		# Classes
 		grid.Add(wx.StaticText(self, label='Classes (comma-separated):'), 0, wx.ALIGN_CENTER_VERTICAL | wx.ALIGN_RIGHT)
 		self.txt_classes = wx.TextCtrl(self)
-		self.txt_classes.SetHint('e.g., punch, other_monkey')
+		self.txt_classes.SetHint('e.g., subject1, subject2')
 		grid.Add(self.txt_classes, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL)
-		grid.Add(wx.StaticText(self, label='Colors editable in sidebar'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label=''), 0, wx.ALIGN_CENTER_VERTICAL)
 
 		# SAM2 Model selector
 		btn_sam = wx.Button(self, label='Browse SAM2…', size=(190, 34))
@@ -654,7 +791,7 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		self.choice_sam2.Bind(wx.EVT_CHOICE, self._on_sam2_choice)
 		grid.Add(btn_sam, 0, wx.ALIGN_CENTER_VERTICAL)
 		grid.Add(self.choice_sam2, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL)
-		grid.Add(wx.StaticText(self, label='Loaded once per session'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label=''), 0, wx.ALIGN_CENTER_VERTICAL)
 
 		# Export folder
 		btn_exp = wx.Button(self, label='Export Folder (optional)…', size=(190, 34))
@@ -662,7 +799,7 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		self.txt_export_dir = wx.TextCtrl(self)
 		grid.Add(btn_exp, 0, wx.ALIGN_CENTER_VERTICAL)
 		grid.Add(self.txt_export_dir, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL)
-		grid.Add(wx.StaticText(self, label='LabGym COCO output'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label='COCO export'), 0, wx.ALIGN_CENTER_VERTICAL)
 
 		# Pool folder
 		btn_pool = wx.Button(self, label='Frame Pool (optional)…', size=(190, 34))
@@ -670,7 +807,7 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		self.txt_pool_dir = wx.TextCtrl(self)
 		grid.Add(btn_pool, 0, wx.ALIGN_CENTER_VERTICAL)
 		grid.Add(self.txt_pool_dir, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL)
-		grid.Add(wx.StaticText(self, label='For flywheel sampling'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label='Source pool'), 0, wx.ALIGN_CENTER_VERTICAL)
 
 		root.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 16)
 
@@ -678,8 +815,12 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		root.Add(self.lbl_detect_banner, 0, wx.LEFT | wx.RIGHT | wx.TOP, 16)
 
 		btn_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.btn_reset = wx.Button(self, label='Reset Project...', size=(140, 36))
+		self.btn_reset.Bind(wx.EVT_BUTTON, self._on_reset_project)
+		self.btn_reset.Hide()
+		btn_row.Add(self.btn_reset, 0, wx.ALIGN_CENTER_VERTICAL)
 		btn_row.AddStretchSpacer(1)
-		self.btn_launch = wx.Button(self, label='Open Unified Workspace  →', size=(260, 42))
+		self.btn_launch = wx.Button(self, label='Open Workspace  →', size=(220, 42))
 		self.btn_launch.Bind(wx.EVT_BUTTON, self._on_launch)
 		btn_row.Add(self.btn_launch, 0)
 		root.Add(btn_row, 0, wx.EXPAND | wx.ALL, 20)
@@ -696,8 +837,28 @@ class PanelLv2_ProjectSetup(wx.Panel):
 
 	def _on_img_dir_text(self, event):
 		path = self.txt_img_dir.GetValue().strip()
-		if path and os.path.isdir(path):
+		if not path:
+			self.lbl_img_info.SetLabel('Required')
+			self.lbl_img_info.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT))
+			self.btn_reset.Hide()
+			self.Layout()
+			return
+		if os.path.isdir(path):
 			self.image_dir = path
+			self.lbl_img_info.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT))
+			self.btn_reset.Show(project_exists(path))
+		else:
+			self.lbl_img_info.SetLabel('Folder not found')
+			self.lbl_img_info.SetForegroundColour(wx.Colour(231, 76, 60))
+			self.btn_reset.Hide()
+		self.Layout()
+
+	def _on_reset_project(self, event):
+		folder = self.txt_img_dir.GetValue().strip()
+		if _confirm_and_reset_project(self, folder):
+			self.txt_classes.SetValue('')
+			self._load_folder_metadata(folder)
+			wx.MessageBox('Project state reset. Images and annotations.json were kept.', 'Reset Complete', wx.OK | wx.ICON_INFORMATION)
 
 	def _load_folder_metadata(self, folder: str):
 		self.image_dir = folder
@@ -706,6 +867,7 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		state, info, recovered = ProjectState.load(folder)
 		paths = reconcile_images(state, info, folder)
 		self.lbl_img_info.SetLabel(f'{len(paths)} images')
+		self.lbl_img_info.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT))
 		if not self.txt_proj_name.GetValue().strip() or project_exists(folder):
 			self.txt_proj_name.SetValue(state.project_name)
 		if state.class_names:
@@ -725,20 +887,24 @@ class PanelLv2_ProjectSetup(wx.Panel):
 		if project_exists(folder):
 			counts = state.status_counts([os.path.basename(p) for p in paths])
 			msg = (
-				f'Resuming saved project: {counts[STATUS_ANNOTATED]} annotated, '
+				f'Saved project found: {counts[STATUS_ANNOTATED]} annotated, '
 				f'{counts[STATUS_AI_SUGGESTED]} AI-suggested, {counts[STATUS_PENDING]} pending, '
 				f'{counts[STATUS_NO_SUBJECT]} no subject.'
 			)
 			if recovered:
-				msg += ' (Recovered from backup!)'
+				msg += ' (Recovered from backup.)'
 			self.lbl_detect_banner.SetLabel(msg)
 			self.lbl_detect_banner.SetForegroundColour(wx.Colour(46, 204, 113))
+			self.btn_reset.Show(True)
 		elif info:
 			self.lbl_detect_banner.SetLabel(f'Detected existing COCO annotations ({len(info)} image records). Ready to import.')
 			self.lbl_detect_banner.SetForegroundColour(wx.Colour(52, 152, 219))
+			self.btn_reset.Show(False)
 		else:
-			self.lbl_detect_banner.SetLabel('New project — auto-save will track your progress in this folder.')
+			self.lbl_detect_banner.SetLabel('New project. Progress saves to .ezannot_project.json in this folder.')
 			self.lbl_detect_banner.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT))
+			self.btn_reset.Show(False)
+		self.Layout()
 
 	def _ensure_sam2_in_choice(self, folder: str):
 		for i, m in enumerate(self.sam2_models, start=1):
@@ -881,7 +1047,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 		super().__init__(
 			parent,
-			title=f'EZannot — {project_state.project_name}',
+			title=f'EZannot - {project_state.project_name}',
 			size=(win_w, win_h),
 			pos=(20, 40),
 		)
@@ -896,7 +1062,17 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		self.clipboard_payload: Optional[dict] = None
 
 		self.active_queue: str = project_state.last_queue if project_state.last_queue in QUEUE_ORDER else STATUS_PENDING
-		self.sort_mode: str = SORT_FILENAME
+		self._queue_sort_prefs: dict[str, str] = {
+			STATUS_PENDING: SORT_DIVERSE,
+			STATUS_AI_SUGGESTED: SORT_LOW_CONF,
+			STATUS_ANNOTATED: SORT_RECENT,
+			STATUS_REVIEW: SORT_FILENAME,
+			STATUS_NO_SUBJECT: SORT_FILENAME,
+		}
+		self.sort_mode: str = self._queue_sort_prefs.get(self.active_queue, SORT_FILENAME)
+		self._diverse_rank: dict[str, int] = {}
+		self._nav_back_stack: list[str] = []
+		self._closing_after_reset: bool = False
 		self.annotated_filters: dict = {}
 		self.current_image_id: int = 0
 		self.active_class_name: str = project_state.class_names[0] if project_state.class_names else 'subject'
@@ -940,40 +1116,45 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		btn_help.Bind(wx.EVT_BUTTON, lambda e: (show_manual_annotation_help(self), self.canvas.SetFocus()))
 		toolbar.Add(btn_help, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 6)
 
-		self.btn_prev = wx.Button(root_panel, label='← Prev', size=(84, 30))
+		self.btn_prev = wx.Button(root_panel, label='← Prev', size=(74, 30))
 		self.btn_prev.Bind(wx.EVT_BUTTON, lambda e: self.navigate_prev())
-		self.btn_next = wx.Button(root_panel, label='Next →', size=(84, 30))
+		self.btn_next = wx.Button(root_panel, label='Next →', size=(74, 30))
 		self.btn_next.Bind(wx.EVT_BUTTON, lambda e: self.navigate_next())
 		toolbar.Add(self.btn_prev, 0, wx.RIGHT, 4)
-		toolbar.Add(self.btn_next, 0, wx.RIGHT, 10)
+		toolbar.Add(self.btn_next, 0, wx.RIGHT, 8)
 
-		self.btn_accept = wx.Button(root_panel, label='Accept AI (A)', size=(108, 30))
+		self.btn_accept = wx.Button(root_panel, label='Accept AI (A)', size=(102, 30))
 		self.btn_accept.Bind(wx.EVT_BUTTON, lambda e: self.accept_current_ai())
-		self.btn_no_subj = wx.Button(root_panel, label='No Subject (N)', size=(116, 30))
+		self.btn_no_subj = wx.Button(root_panel, label='No Subject (N)', size=(108, 30))
 		self.btn_no_subj.Bind(wx.EVT_BUTTON, lambda e: self.mark_no_subject_and_next())
-		self.btn_review = wx.Button(root_panel, label='Review (R)', size=(92, 30))
+		self.btn_review = wx.Button(root_panel, label='Review (R)', size=(86, 30))
 		self.btn_review.Bind(wx.EVT_BUTTON, lambda e: self.toggle_review_flag())
 		toolbar.Add(self.btn_accept, 0, wx.RIGHT, 4)
 		toolbar.Add(self.btn_no_subj, 0, wx.RIGHT, 4)
-		toolbar.Add(self.btn_review, 0, wx.RIGHT, 10)
+		toolbar.Add(self.btn_review, 0, wx.RIGHT, 8)
 
-		self.btn_undo = wx.Button(root_panel, label='Undo', size=(64, 30))
+		self.btn_undo = wx.Button(root_panel, label='Undo', size=(58, 30))
 		self.btn_undo.Bind(wx.EVT_BUTTON, lambda e: self.undo())
-		self.btn_redo = wx.Button(root_panel, label='Redo', size=(64, 30))
+		self.btn_redo = wx.Button(root_panel, label='Redo', size=(58, 30))
 		self.btn_redo.Bind(wx.EVT_BUTTON, lambda e: self.redo())
 		toolbar.Add(self.btn_undo, 0, wx.RIGHT, 4)
-		toolbar.Add(self.btn_redo, 0, wx.RIGHT, 10)
+		toolbar.Add(self.btn_redo, 0, wx.RIGHT, 8)
 
 		toolbar.AddStretchSpacer(1)
 
-		# Flywheel toolbar slots (wired in Branch 3)
+		# Flywheel toolbar slots
 		self.flywheel_toolbar_sizer = wx.BoxSizer(wx.HORIZONTAL)
 		toolbar.Add(self.flywheel_toolbar_sizer, 0, wx.ALIGN_CENTER_VERTICAL)
 		self._build_flywheel_buttons(root_panel, self.flywheel_toolbar_sizer)
 
-		self.btn_export = wx.Button(root_panel, label='Export LabGym', size=(126, 30))
+		self.btn_project = wx.Button(root_panel, label='Project', size=(72, 30))
+		self.btn_project.Bind(wx.EVT_BUTTON, self.on_project_info_click)
+		wx.Button.SetToolTip(self.btn_project, 'Show project storage paths or reset saved state.')
+		toolbar.Add(self.btn_project, 0, wx.LEFT, 4)
+
+		self.btn_export = wx.Button(root_panel, label='Export LabGym', size=(116, 30))
 		self.btn_export.Bind(wx.EVT_BUTTON, self.on_export_click)
-		toolbar.Add(self.btn_export, 0, wx.LEFT, 6)
+		toolbar.Add(self.btn_export, 0, wx.LEFT, 4)
 
 		root.Add(toolbar, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
 
@@ -1049,6 +1230,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 				'toggle_sam2': self.toggle_sam2,
 				'class_selected': self.set_active_class,
 				'add_class': self.add_class_inline,
+				'edit_class': self.edit_class_dialog,
 				'pick_class_color': self.pick_class_color,
 				'instance_selected': self._on_sidebar_instance_selected,
 				'reclass_selected': self.reclassify_selected_instance,
@@ -1109,7 +1291,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 	def on_auto_annotate_click(self, event):
 		from .gui_flywheel import AutoAnnotateDialog
-		pending = [p for p in self.image_paths if self._status_of(os.path.basename(p)) == STATUS_PENDING]
+		pending = self._queue_paths(STATUS_PENDING)
 		if not pending:
 			wx.MessageBox('No Pending images left to Auto-Label.', 'Info', wx.OK | wx.ICON_INFORMATION)
 			self.canvas.SetFocus()
@@ -1129,6 +1311,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			return
 		images_before, images_after = {}, {}
 		states_before, states_after = {}, {}
+		now_ts = utc_now_iso()
 		for img_name, pred in results.items():
 			images_before[img_name] = snapshot_image_payload(self.information, img_name)
 			states_before[img_name] = self.project_state.ensure_image_state(img_name).to_dict()
@@ -1145,6 +1328,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			st.status = STATUS_AI_SUGGESTED
 			st.source = f'round_{self.project_state.flywheel_round}' if self.project_state.flywheel_round > 0 else 'annotator'
 			st.confidences = confs
+			st.updated_at = now_ts
 
 			images_after[img_name] = snapshot_image_payload(self.information, img_name)
 			states_after[img_name] = st.to_dict()
@@ -1157,14 +1341,12 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			states_before=states_before,
 			states_after=states_after,
 		))
+		self._queue_sort_prefs[STATUS_AI_SUGGESTED] = sort_mode
 		self.sort_mode = sort_mode
-		for i, (k, _) in enumerate(SORT_CHOICES):
-			if k == sort_mode:
-				self.sort_choice.SetSelection(i)
-				break
+		self._sync_sort_choice_ui()
 		self.save_now()
 		self.select_queue(STATUS_AI_SUGGESTED)
-		self.flash(f'Auto-labeled {len(results)} frames. Press A to accept or edit directly!')
+		self.flash(f'Auto-labeled {len(results)} frames. Press A to accept or edit directly.')
 
 	# --- Helpers ---
 
@@ -1193,6 +1375,35 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		st = self.project_state.image_states.get(name)
 		return st.status if st is not None else STATUS_PENDING
 
+	def _sync_sort_choice_ui(self) -> None:
+		for i, (k, _) in enumerate(SORT_CHOICES):
+			if k == self.sort_mode:
+				self.sort_choice.SetSelection(i)
+				break
+
+	def _ensure_diverse_order(self) -> None:
+		if not self.image_paths:
+			return
+		# Recompute only if we have no ranks yet or images were added/removed
+		on_disk_names = {os.path.basename(p) for p in self.image_paths}
+		if self._diverse_rank and set(self._diverse_rank.keys()) == on_disk_names:
+			return
+		cache_dir = os.path.join(self.project_state.image_dir, '.ezannot_cache')
+		if len(self.image_paths) >= 40:
+			self.flash('Ordering images by visual diversity...')
+			wx.YieldIfNeeded()
+		ordered = compute_diverse_order(self.image_paths, cache_dir=cache_dir)
+		self._diverse_rank = {os.path.basename(p): i for i, p in enumerate(ordered)}
+
+	def _push_back_stack(self, path: Optional[str]) -> None:
+		if not path:
+			return
+		if self._nav_back_stack and self._nav_back_stack[-1] == path:
+			return
+		self._nav_back_stack.append(path)
+		if len(self._nav_back_stack) > 100:
+			del self._nav_back_stack[:-100]
+
 	def _queue_paths(self, queue_id: Optional[str] = None) -> list[str]:
 		qid = queue_id or self.active_queue
 		out = []
@@ -1205,7 +1416,10 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 				if not matches_class_count_filter(rec.get('class_names', []), self.annotated_filters):
 					continue
 			out.append(path)
-		return sort_queue_paths(out, self.project_state.image_states, self.sort_mode)
+		eff_sort = self.sort_mode if qid == self.active_queue else self._queue_sort_prefs.get(qid, SORT_FILENAME)
+		if eff_sort == SORT_DIVERSE:
+			self._ensure_diverse_order()
+		return sort_queue_paths(out, self.project_state.image_states, eff_sort, diverse_rank=self._diverse_rank)
 
 	def _select_initial_image(self) -> None:
 		last_img = self.project_state.last_image
@@ -1213,14 +1427,18 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			for idx, p in enumerate(self.image_paths):
 				if os.path.basename(p) == last_img:
 					self.active_queue = self._status_of(last_img)
+					self.sort_mode = self._queue_sort_prefs.get(self.active_queue, SORT_FILENAME)
+					self._sync_sort_choice_ui()
 					self.current_image_id = idx
 					self.load_current_image()
 					return
 		# Pick first non-empty queue in priority order
 		for q in QUEUE_ORDER:
+			self.active_queue = q
+			self.sort_mode = self._queue_sort_prefs.get(q, SORT_FILENAME)
+			self._sync_sort_choice_ui()
 			qpaths = self._queue_paths(q)
 			if qpaths:
-				self.active_queue = q
 				self.current_image_id = self.image_paths.index(qpaths[0])
 				self.load_current_image()
 				return
@@ -1260,7 +1478,8 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 	def _on_close(self, event) -> None:
 		if self._save_timer.IsRunning():
 			self._save_timer.Stop()
-		self.save_now()
+		if not self._closing_after_reset:
+			self.save_now()
 		self.sam2_service.unload()
 		event.Skip()
 
@@ -1294,7 +1513,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 				self.mark_dirty()
 				self._update_sam2_sidebar()
 			else:
-				self.flash('No valid SAM2 model configured — use Polygon (P) or pick a SAM2 folder.')
+				self.flash('No valid SAM2 model configured. Use Polygon (P) or pick a SAM2 folder.')
 				return False
 		self.flash('Loading SAM2 model (once per session)…')
 		wx.YieldIfNeeded()
@@ -1364,8 +1583,10 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		return qpaths[-1] if qpaths else None
 
 	def navigate_next(self) -> None:
+		cur = self.current_image_path()
 		nxt = self._next_path_in_queue()
 		if nxt is not None:
+			self._push_back_stack(cur)
 			self.current_image_id = self.image_paths.index(nxt)
 			self.load_current_image()
 			self.mark_dirty()
@@ -1375,6 +1596,28 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 	def navigate_prev(self) -> None:
 		prv = self._prev_path_in_queue()
+		# If current frame left the top of the queue (e.g. just annotated it and advanced),
+		# jump straight back to that previous frame via the history stack.
+		if self._nav_back_stack:
+			top = self._nav_back_stack[-1]
+			if top in self.image_paths and (prv is None or top != prv):
+				if self._status_of(os.path.basename(top)) != self.active_queue:
+					self._nav_back_stack.pop()
+					self.active_queue = self._status_of(os.path.basename(top))
+					self.sort_mode = self._queue_sort_prefs.get(self.active_queue, SORT_FILENAME)
+					self._sync_sort_choice_ui()
+					self.current_image_id = self.image_paths.index(top)
+					self.load_current_image()
+					self.mark_dirty()
+					self.canvas.SetFocus()
+					return
+				if prv is None:
+					self._nav_back_stack.pop()
+					self.current_image_id = self.image_paths.index(top)
+					self.load_current_image()
+					self.mark_dirty()
+					self.canvas.SetFocus()
+					return
 		if prv is not None:
 			self.current_image_id = self.image_paths.index(prv)
 			self.load_current_image()
@@ -1386,6 +1629,8 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		if cur_path:
 			self._queue_last_path[self.active_queue] = cur_path
 		self.active_queue = qid
+		self.sort_mode = self._queue_sort_prefs.get(qid, SORT_FILENAME)
+		self._sync_sort_choice_ui()
 		qpaths = self._queue_paths(qid)
 		last = self._queue_last_path.get(qid)
 		if last in qpaths:
@@ -1434,6 +1679,9 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		sel = self.sort_choice.GetSelection()
 		if 0 <= sel < len(SORT_CHOICES):
 			self.sort_mode = SORT_CHOICES[sel][0]
+			self._queue_sort_prefs[self.active_queue] = self.sort_mode
+			if self.sort_mode == SORT_DIVERSE:
+				self._ensure_diverse_order()
 		self.refresh_ui()
 		self.canvas.SetFocus()
 
@@ -1470,7 +1718,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 		self.btn_undo.Enable(self.history.can_undo or bool(self.fg_points or self.bg_points or self.draft_polygon))
 		self.btn_redo.Enable(self.history.can_redo)
-		self.btn_prev.Enable(self._prev_path_in_queue() is not None)
+		self.btn_prev.Enable(self._prev_path_in_queue() is not None or bool(self._nav_back_stack))
 		self.btn_next.Enable(self._next_path_in_queue() is not None)
 
 		cur_status = self._status_of(cur_name) if cur_name else STATUS_PENDING
@@ -1552,12 +1800,79 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 			self.refresh_ui()
 		dlg.Destroy()
 
+	def edit_class_dialog(self, class_name: str) -> None:
+		spec = self.project_state.get_class(class_name)
+		if spec is None:
+			return
+		has_model = bool(self.project_state.active_annotator_dir) or self.project_state.flywheel_round > 0
+		dlg = ClassEditDialog(
+			self,
+			spec,
+			can_delete=len(self.project_state.classes) > 1,
+			has_trained_model=has_model,
+		)
+		if dlg.ShowModal() != wx.ID_OK:
+			dlg.Destroy()
+			self.canvas.SetFocus()
+			return
+		action = dlg.action
+		new_name = dlg.new_name
+		new_color = dlg.new_color
+		new_min = dlg.new_min_count
+		new_max = dlg.new_max_count
+		dlg.Destroy()
+
+		if action == 'delete':
+			n_objs = sum(
+				rec.get('class_names', []).count(class_name)
+				for rec in self.information.values()
+			)
+			if n_objs > 0:
+				confirm = wx.MessageBox(
+					f'Delete class "{class_name}" and its {n_objs} labeled object(s) across the project?',
+					'Delete Class',
+					wx.YES_NO | wx.ICON_WARNING,
+				)
+				if confirm != wx.YES:
+					self.canvas.SetFocus()
+					return
+			try:
+				removed = self.project_state.delete_class(class_name, self.information, delete_polygons=True)
+				if self.active_class_name == class_name and self.project_state.class_names:
+					self.active_class_name = self.project_state.class_names[0]
+				self.annotated_filters.pop(class_name, None)
+				self.mark_dirty()
+				self.refresh_ui()
+				self.flash(f'Deleted class "{class_name}" ({removed} object(s) removed).')
+			except ValueError as exc:
+				wx.MessageBox(str(exc), 'Cannot Delete Class', wx.OK | wx.ICON_ERROR)
+		elif action == 'save':
+			try:
+				if new_name != class_name:
+					self.project_state.rename_class(class_name, new_name, self.information)
+					if self.active_class_name == class_name:
+						self.active_class_name = new_name
+					if class_name in self.annotated_filters:
+						self.annotated_filters[new_name] = self.annotated_filters.pop(class_name)
+				target = self.project_state.get_class(new_name)
+				if target is not None:
+					target.color = new_color
+					target.min_count = new_min
+					target.max_count = new_max
+				self.mark_dirty()
+				self.refresh_ui()
+				self.flash(f'Updated class "{new_name}".')
+			except ValueError as exc:
+				wx.MessageBox(str(exc), 'Invalid Class Name', wx.OK | wx.ICON_ERROR)
+		self.canvas.SetFocus()
+
 	# --- Undo / Redo helpers ---
 
 	def _record_single_action(self, action_type: str, label: str, image_name: str, mutate_fn: Callable[[], None]) -> None:
 		img_before = snapshot_image_payload(self.information, image_name)
 		st_before = self.project_state.ensure_image_state(image_name).to_dict()
 		mutate_fn()
+		self.project_state.ensure_image_state(image_name).updated_at = utc_now_iso()
 		img_after = snapshot_image_payload(self.information, image_name)
 		st_after = self.project_state.ensure_image_state(image_name).to_dict()
 		self.history.push(HistoryAction(
@@ -1779,6 +2094,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		st = self.project_state.ensure_image_state(name)
 		if st.status == STATUS_AI_SUGGESTED:
 			st.status = STATUS_ANNOTATED
+		st.updated_at = utc_now_iso()
 		self.history.push(HistoryAction(
 			action_type='vertex_drag',
 			label='Edit vertices',
@@ -1838,6 +2154,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 	def accept_current_ai(self) -> None:
 		name = self.current_image_name()
+		cur_path = self.current_image_path()
 		if not name or self._status_of(name) != STATUS_AI_SUGGESTED:
 			return
 		nxt = self._next_path_in_queue()
@@ -1861,6 +2178,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 		self._record_single_action('accept_ai', 'Accept AI prediction', name, _mutate)
 		if nxt is not None:
+			self._push_back_stack(cur_path)
 			self.current_image_id = self.image_paths.index(nxt)
 			self.load_current_image()
 		else:
@@ -1868,6 +2186,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 	def mark_no_subject_and_next(self) -> None:
 		name = self.current_image_name()
+		cur_path = self.current_image_path()
 		if not name:
 			return
 		nxt = self._next_path_in_queue()
@@ -1882,6 +2201,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		self._clear_draft()
 		self._record_single_action('no_subject', 'Mark No Subject', name, _mutate)
 		if nxt is not None:
+			self._push_back_stack(cur_path)
 			self.current_image_id = self.image_paths.index(nxt)
 			self.load_current_image()
 		else:
@@ -1889,6 +2209,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 
 	def toggle_review_flag(self, force_done: bool = False) -> None:
 		name = self.current_image_name()
+		cur_path = self.current_image_path()
 		if not name:
 			return
 		cur_status = self._status_of(name)
@@ -1905,6 +2226,7 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		label = 'Finish Review' if cur_status == STATUS_REVIEW else 'Flag for Review'
 		self._record_single_action('review_flag', label, name, _mutate)
 		if nxt is not None and cur_status != STATUS_REVIEW:
+			self._push_back_stack(cur_path)
 			self.current_image_id = self.image_paths.index(nxt)
 			self.load_current_image()
 
@@ -2057,6 +2379,20 @@ class WindowLv3_UnifiedEditor(wx.Frame):
 		dlg.CentreOnParent()
 		dlg.ShowModal()
 		dlg.Destroy()
+		self.canvas.SetFocus()
+
+	def on_project_info_click(self, event):
+		self.save_now()
+		dlg = ProjectInfoDialog(self, self.project_state)
+		dlg.ShowModal()
+		did_reset = dlg.did_reset
+		dlg.Destroy()
+		if did_reset:
+			self._closing_after_reset = True
+			if self.on_saved is not None:
+				self.on_saved()
+			self.Close()
+			return
 		self.canvas.SetFocus()
 
 	def on_export_click(self, event):

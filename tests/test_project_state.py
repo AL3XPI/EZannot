@@ -11,11 +11,13 @@ from EZannot.project_state import (
 	STATUS_ANNOTATED,
 	STATUS_REVIEW,
 	STATUS_NO_SUBJECT,
+	ClassSpec,
 	ImageState,
 	ProjectState,
 	RecentProjectsStore,
 	reconcile_images,
 	discover_sam2_models,
+	reset_project_folder,
 )
 
 
@@ -194,3 +196,83 @@ def test_discover_sam2_skips_git_lfs_pointers_and_deduplicates(tmp_path):
 	assert paths.count(os.path.realpath(str(real_dir))) == 1
 	matching = [f for f in found if os.path.realpath(f[1]) == os.path.realpath(str(real_dir))]
 	assert 'MB)' in matching[0][0]
+
+
+def test_class_count_limits_rename_and_delete(tmp_path):
+	state = ProjectState(project_name='edit_cls', image_dir=str(tmp_path))
+	state.classes = [
+		ClassSpec(name='punch', color=(46, 204, 113), min_count=0, max_count=1),
+		ClassSpec(name='test', color=(52, 152, 219)),
+		ClassSpec(name='test1', color=(231, 76, 60)),
+	]
+	assert state.get_class('punch').count_range_label() == '0-1'
+	assert state.class_max_counts() == {'punch': 1}
+	state.image_states = {
+		'f1.jpg': ImageState(status=STATUS_ANNOTATED, updated_at='2026-12-20T10:00:00+00:00'),
+		'f2.jpg': ImageState(status=STATUS_ANNOTATED, updated_at='2026-12-20T11:00:00+00:00'),
+	}
+	info = {
+		'f1.jpg': {'polygons': [[(0, 0), (10, 0), (10, 10)]], 'class_names': ['punch']},
+		'f2.jpg': {'polygons': [[(1, 1), (9, 1), (9, 9)]], 'class_names': ['test']},
+	}
+	state.save(information=info)
+
+	loaded, loaded_info, _ = ProjectState.load(str(tmp_path))
+	assert loaded.get_class('punch').min_count == 0
+	assert loaded.get_class('punch').max_count == 1
+	assert loaded.image_states['f2.jpg'].updated_at == '2026-12-20T11:00:00+00:00'
+
+	assert loaded.rename_class('punch', 'Punch', loaded_info) is True
+	assert loaded_info['f1.jpg']['class_names'] == ['Punch']
+	assert loaded.class_max_counts() == {'Punch': 1}
+
+	removed = loaded.delete_class('test', loaded_info, delete_polygons=True)
+	assert removed == 1
+	assert loaded.image_states['f2.jpg'].status == STATUS_PENDING
+	assert 'test' not in loaded.class_names
+
+
+def test_reset_project_folder_preserves_images_and_annotations_json(tmp_path, monkeypatch):
+	monkeypatch.setenv('EZANNOT_CONFIG_DIR', str(tmp_path / 'cfg'))
+	proj = tmp_path / 'proj'
+	proj.mkdir()
+	img = proj / 'frame1.jpg'
+	_touch_img(img)
+	coco = proj / 'annotations.json'
+	coco.write_text('{"images": []}')
+	cache = proj / '.ezannot_cache'
+	cache.mkdir()
+	(cache / 'diversity_descriptors.json').write_text('{}')
+	models = proj / 'models' / 'round_1'
+	models.mkdir(parents=True)
+	(models / 'model_final.pth').write_bytes(b'x')
+
+	state = ProjectState(project_name='r', image_dir=str(proj))
+	state.save(information={'frame1.jpg': {'polygons': [[(0, 0), (5, 0), (5, 5)]], 'class_names': ['punch']}})
+	RecentProjectsStore().record_project(state, total_images=1)
+
+	reset_project_folder(str(proj), delete_models=False)
+	assert not (proj / PROJECT_FILENAME).exists()
+	assert not (proj / DRAFT_ANNOTATIONS_FILENAME).exists()
+	assert not cache.exists()
+	# Preserved
+	assert img.is_file()
+	assert coco.is_file()
+	assert (models / 'model_final.pth').is_file()
+	assert RecentProjectsStore().recent_projects == []
+
+
+def test_recent_projects_prune_missing(tmp_path, monkeypatch):
+	monkeypatch.setenv('EZANNOT_CONFIG_DIR', str(tmp_path / 'cfg'))
+	exists_dir = tmp_path / 'exists'
+	exists_dir.mkdir()
+	gone_dir = tmp_path / 'gone'
+
+	store = RecentProjectsStore()
+	store.record_project(ProjectState(project_name='ok', image_dir=str(exists_dir)), total_images=1)
+	store.record_project(ProjectState(project_name='missing', image_dir=str(gone_dir)), total_images=1)
+	assert len(store.recent_projects) == 2
+
+	removed = store.prune_missing()
+	assert removed == 1
+	assert [r['project_name'] for r in store.recent_projects] == ['ok']

@@ -133,17 +133,61 @@ def test_auto_annotate_worker_retains_confidence_scores(tmp_path):
 		def load(self, path, kinds):
 			self.kinds = kinds
 
-		def predict_image_with_scores(self, img, object_kinds=None, detection_threshold=None, epsilon_ratio=0.005):
+		def predict_image_with_scores(self, img, object_kinds=None, detection_threshold=None, epsilon_ratio=0.005, max_counts=None):
+			self.last_max_counts = max_counts
 			return [
 				{'polygon': [(5, 5), (30, 5), (30, 30)], 'class_name': 'punch', 'score': 0.92},
 				{'polygon': [(50, 50), (70, 50), (70, 70)], 'class_name': 'punch', 'score': 0.41},
 			]
 
-	worker = AutoAnnotateWorker(str(ann_dir), [str(p1)], score_floor=0.25, annotator_factory=FakeAnnotator)
+	worker = AutoAnnotateWorker(str(ann_dir), [str(p1)], score_floor=0.25, max_counts={'punch': 1}, annotator_factory=FakeAnnotator)
 	res = worker.run_sync()
 	assert 'f1.jpg' in res
 	assert res['f1.jpg']['confidences'] == [0.92, 0.41]
 	assert len(res['f1.jpg']['polygons']) == 2
+
+
+def test_predict_image_with_scores_enforces_max_counts_and_resizes():
+	import torch
+	from types import SimpleNamespace
+	from EZannot.annotator import Annotator
+
+	ann = Annotator.__new__(Annotator)
+	ann.device = 'cpu'
+	ann.object_mapping = {'0': 'punch'}
+	ann.inferencing_framesize = 640
+	ann._resize_aug = SimpleNamespace(
+		get_transform=lambda img: SimpleNamespace(
+			apply_image=lambda im: cv2.resize(im, (640, 360)),
+		)
+	)
+	seen_shapes = []
+
+	def fake_inference(inputs):
+		inp = inputs[0]
+		seen_shapes.append((tuple(inp['image'].shape), inp.get('height'), inp.get('width')))
+		# 3 non-overlapping punch masks with scores 0.35, 0.91, 0.62
+		masks = np.zeros((3, 108, 192), dtype=bool)
+		masks[0, 5:25, 5:25] = True
+		masks[1, 30:55, 60:90] = True
+		masks[2, 70:95, 130:160] = True
+		boxes = np.array([[5, 5, 25, 25], [60, 30, 90, 55], [130, 70, 160, 95]], dtype=np.float32)
+		inst = SimpleNamespace(
+			pred_masks=torch.tensor(masks),
+			pred_boxes=SimpleNamespace(tensor=torch.tensor(boxes)),
+			pred_classes=torch.tensor([0, 0, 0]),
+			scores=torch.tensor([0.35, 0.91, 0.62]),
+		)
+		return [{'instances': SimpleNamespace(to=lambda _: inst)}]
+
+	ann.inference = fake_inference
+	img = np.zeros((108, 192, 3), dtype=np.uint8)
+	preds = ann.predict_image_with_scores(img, object_kinds=['punch'], detection_threshold=0.25, max_counts={'punch': 1})
+	# Resized to inferencing_framesize with original H/W passed through
+	assert seen_shapes == [((3, 360, 640), 108, 192)]
+	# Capped to top 1 by score
+	assert len(preds) == 1
+	assert abs(preds[0]['score'] - 0.91) < 1e-4
 
 
 def test_progress_hook_reports_and_cancels():

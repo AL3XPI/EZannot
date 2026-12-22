@@ -14,7 +14,7 @@ from skimage import exposure
 from EZannot.detectron2 import model_zoo
 from EZannot.detectron2.checkpoint import DetectionCheckpointer
 from EZannot.detectron2.config import get_cfg
-from EZannot.detectron2.data import MetadataCatalog,DatasetCatalog,build_detection_test_loader
+from EZannot.detectron2.data import MetadataCatalog,DatasetCatalog,build_detection_test_loader,transforms as T
 from EZannot.detectron2.data.datasets import register_coco_instances
 from EZannot.detectron2.engine import DefaultTrainer,DefaultPredictor
 from EZannot.detectron2.engine.train_loop import HookBase
@@ -107,6 +107,7 @@ class Annotator():
 		self.inferencing_framesize=None
 		self.black_background=None
 		self.current_annotator=None # the current Annotator used for inference
+		self._resize_aug=None
 
 
 	def train(self,path_to_annotation,path_to_trainingimages,path_to_annotator,iteration_num,inference_size,num_rois,black_background=0,progress_callback=None,stop_event=None):
@@ -289,6 +290,10 @@ class Annotator():
 		self.current_annotator=build_model(cfg)
 		DetectionCheckpointer(self.current_annotator).load(annotator_model)
 		self.current_annotator.eval()
+		self._resize_aug=T.ResizeShortestEdge(
+			[self.inferencing_framesize,self.inferencing_framesize],
+			self.inferencing_framesize,
+		)
 
 
 	def inference(self,inputs):
@@ -310,11 +315,17 @@ class Annotator():
 		sliding=False,
 		overlap=0.2,
 		epsilon_ratio=0.005,
+		max_counts=None,
 	):
-		"""Run instance segmentation on one BGR image and retain per-polygon confidence scores."""
+		"""Run instance segmentation on one BGR image and retain per-polygon confidence scores.
+
+		Resizes full frames to inferencing_framesize matching DefaultPredictor so Detectron2 runs
+		at the exact scale it was trained on (and scales output masks back to native resolution).
+		"""
 		filters=filters or {}
 		allowed=set(object_kinds) if object_kinds else set(self.object_mapping.values())
 		thresholds=detection_threshold or {}
+		max_counts=max_counts or {}
 		results=[]
 
 		if sliding and self.inferencing_framesize:
@@ -339,7 +350,16 @@ class Annotator():
 					full_mask[y:y+hm,x:x+wm]=np.maximum(full_mask[y:y+hm,x:x+wm],masks[i])
 					results.append({'mask':full_mask,'score':float(scores[i]),'class':classes[i],'box':boxes[i]+np.array([x,y,x,y])})
 		else:
-			output=self.inference([{'image':torch.as_tensor(image_bgr.astype('float32').transpose(2,0,1))}])
+			orig_h,orig_w=image_bgr.shape[:2]
+			if self._resize_aug is not None and max(orig_h,orig_w)!=self.inferencing_framesize:
+				inp_img=self._resize_aug.get_transform(image_bgr).apply_image(image_bgr)
+			else:
+				inp_img=image_bgr
+			output=self.inference([{
+				'image':torch.as_tensor(inp_img.astype('float32').transpose(2,0,1)),
+				'height':orig_h,
+				'width':orig_w,
+			}])
 			instances=output[0]['instances'].to('cpu')
 			masks=instances.pred_masks.numpy().astype(np.uint8)
 			boxes=instances.pred_boxes.tensor.numpy()
@@ -359,7 +379,7 @@ class Annotator():
 			if cs not in allowed:
 				continue
 			cs_inds=np.where(temp_classes==cs)[0]
-			keep=nms(torch.tensor(temp_boxes[cs_inds],dtype=torch.float32),torch.tensor(temp_scores[cs_inds],dtype=torch.float32),iou_threshold=0.5)
+			keep=nms(torch.tensor(temp_boxes[cs_inds],dtype=torch.float32),torch.tensor(temp_scores[cs_inds],dtype=torch.float32),iou_threshold=0.45)
 			for k in keep:
 				kept.append(results[cs_inds[int(k)]])
 
@@ -375,11 +395,12 @@ class Annotator():
 				flat=csr_matrix(np.asarray(obj_masks,dtype=np.uint8).reshape(len(obj_masks),-1))
 				inter=np.asarray((flat @ flat.T).todense())
 				excl=np.zeros(len(obj_masks),dtype=bool)
-				excl[np.where((inter/mask_area[:,None]>0.8) & (mask_area[:,None]<mask_area[None,:]))[0]]=True
+				excl[np.where((inter/mask_area[:,None]>0.65) & (mask_area[:,None]<mask_area[None,:]))[0]]=True
 				obj_masks=[m for m,ex in zip(obj_masks,excl) if not ex]
 				obj_scores=[s for s,ex in zip(obj_scores,excl) if not ex]
 
 			min_score=float(thresholds.get(cname,0.0)) if isinstance(thresholds,dict) else float(thresholds)
+			cls_preds=[]
 			for mask,score in zip(obj_masks,obj_scores):
 				if score<min_score:
 					continue
@@ -392,7 +413,13 @@ class Annotator():
 					continue
 				if 'area' in filters and (area<filters['area'][0] or area>filters['area'][1]):
 					continue
-				predictions.append({'polygon':poly,'class_name':cname,'score':float(score)})
+				cls_preds.append({'polygon':poly,'class_name':cname,'score':float(score)})
+
+			cls_preds.sort(key=lambda r: r['score'],reverse=True)
+			cap=max_counts.get(cname)
+			if cap is not None:
+				cls_preds=cls_preds[:max(0,int(cap))]
+			predictions.extend(cls_preds)
 
 		predictions.sort(key=lambda r: r['score'],reverse=True)
 		return predictions
@@ -493,7 +520,16 @@ class AutoAnnotation():
 
 			else:
 
-				output=self.annotator.inference([{'image':torch.as_tensor(image.astype('float32').transpose(2,0,1))}])
+				orig_h,orig_w=image.shape[:2]
+				if self.annotator._resize_aug is not None and max(orig_h,orig_w)!=self.inferencing_framesize:
+					inp_img=self.annotator._resize_aug.get_transform(image).apply_image(image)
+				else:
+					inp_img=image
+				output=self.annotator.inference([{
+					'image':torch.as_tensor(inp_img.astype('float32').transpose(2,0,1)),
+					'height':orig_h,
+					'width':orig_w,
+				}])
 
 				instances=output[0]['instances'].to('cpu')
 				masks=instances.pred_masks.numpy().astype(np.uint8)

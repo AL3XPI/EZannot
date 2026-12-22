@@ -162,7 +162,7 @@ class QuickTrainDialog(wx.Dialog):
 	"""Non-blocking flywheel Quick-Train dialog with device-aware presets, loss readout, and Cancel."""
 
 	def __init__(self, parent, project_state: ProjectState, information: dict, image_paths: list[str]):
-		super().__init__(parent, title='Quick-Train Annotator (Active-Learning Round)', size=(580, 460))
+		super().__init__(parent, title='Train Annotator', size=(560, 440))
 		self.project_state = project_state
 		self.information = information
 		self.image_paths = image_paths
@@ -179,22 +179,21 @@ class QuickTrainDialog(wx.Dialog):
 		root = wx.BoxSizer(wx.VERTICAL)
 		names = [os.path.basename(p) for p in self.image_paths]
 		counts = self.project_state.status_counts(names)
-		dev_label = 'CUDA GPU' if self.device == 'cuda' else 'CPU (Mac-safe)'
 
-		header = wx.StaticText(
-			self,
-			label=(
-				f'Verified training data: {counts[STATUS_ANNOTATED]} Annotated  •  '
-				f'{counts[STATUS_NO_SUBJECT]} No Subject  (AI-Suggested && Pending excluded)\n'
-				f'Next model round: round_{self.project_state.flywheel_round + 1}   •   Device: {dev_label}'
-			),
-		)
-		root.Add(header, 0, wx.ALL, 12)
+		summary_box = wx.StaticBox(self, label='Training Data')
+		sb = wx.StaticBoxSizer(summary_box, wx.VERTICAL)
+		sum_grid = wx.FlexGridSizer(cols=2, hgap=24, vgap=4)
+		sum_grid.Add(wx.StaticText(self, label=f'Annotated: {counts[STATUS_ANNOTATED]}'), 0)
+		sum_grid.Add(wx.StaticText(self, label=f'No Subject (empty): {counts[STATUS_NO_SUBJECT]}'), 0)
+		sum_grid.Add(wx.StaticText(self, label=f'Output: models/round_{self.project_state.flywheel_round + 1}'), 0)
+		sum_grid.Add(wx.StaticText(self, label=f'Excluded: {counts[STATUS_AI_SUGGESTED]} AI, {counts[STATUS_PENDING]} pending'), 0)
+		sb.Add(sum_grid, 0, wx.ALL, 8)
+		root.Add(sb, 0, wx.EXPAND | wx.ALL, 12)
 
 		grid = wx.FlexGridSizer(cols=2, hgap=12, vgap=10)
 		grid.AddGrowableCol(1, 1)
 
-		grid.Add(wx.StaticText(self, label='Training Preset:'), 0, wx.ALIGN_CENTER_VERTICAL)
+		grid.Add(wx.StaticText(self, label='Preset:'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self._preset_keys = ['bootstrap', 'refinement', 'final']
 		self.choice_preset = wx.Choice(self, choices=[FLYWHEEL_PRESETS[k]['label'] for k in self._preset_keys] + ['Custom'])
 		self.choice_preset.SetSelection(0)
@@ -214,43 +213,45 @@ class QuickTrainDialog(wx.Dialog):
 		grid.Add(wx.StaticText(self, label='Training Size:'), 0, wx.ALIGN_CENTER_VERTICAL)
 		self._size_values = [640, 800, 1024, None]
 		self.choice_size = wx.Choice(self, choices=[
-			'Fast — 640 px (recommended on Mac CPU)',
-			'Balanced — 800 px',
-			'High — 1024 px (GPU)',
-			'Native image width',
+			'640 px (fast)',
+			'800 px (balanced)',
+			'1024 px (high)',
+			'Native width',
 		])
 		self.choice_size.SetSelection(2 if self.device == 'cuda' else 0)
 		grid.Add(self.choice_size, 1, wx.EXPAND)
 
-		grid.Add(wx.StaticText(self, label='Background:'), 0, wx.ALIGN_CENTER_VERTICAL)
-		self.choice_bg = wx.Choice(self, choices=['Lighter / normal background', 'Black / darker background'])
+		bg_lbl = wx.StaticText(self, label='Background:')
+		wx.Window.SetToolTip(bg_lbl, 'Saved as model metadata for LabGym.')
+		grid.Add(bg_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+		self.choice_bg = wx.Choice(self, choices=['Lighter than subject', 'Darker / black'])
 		self.choice_bg.SetSelection(0)
 		grid.Add(self.choice_bg, 1, wx.EXPAND)
 
 		root.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
 
-		self.chk_light_aug = wx.CheckBox(self, label='Apply preset light augmentation in temporary staging folder (raw frames stay clean)')
+		self.chk_light_aug = wx.CheckBox(self, label='Use preset augmentation in temp folder (keeps raw frames unchanged)')
 		self.chk_light_aug.SetValue(True)
 		root.Add(self.chk_light_aug, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
 
 		# Progress area
-		self.lbl_phase = wx.StaticText(self, label='Ready to train.')
+		self.lbl_phase = wx.StaticText(self, label='Ready.')
 		root.Add(self.lbl_phase, 0, wx.LEFT | wx.RIGHT | wx.TOP, 14)
 
 		self.gauge = wx.Gauge(self, range=100, size=(-1, 18))
 		root.Add(self.gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
 
-		self.lbl_metrics = wx.StaticText(self, label='Iteration: -   •   Loss: -   •   Elapsed: 0:00   •   ETA: -')
+		self.lbl_metrics = wx.StaticText(self, label='Iter: -   |   Loss: -   |   Elapsed: 0:00   |   ETA: -')
 		root.Add(self.lbl_metrics, 0, wx.LEFT | wx.RIGHT | wx.TOP, 6)
 
 		btns = wx.BoxSizer(wx.HORIZONTAL)
 		btns.AddStretchSpacer(1)
-		self.btn_start = wx.Button(self, label='Start Quick-Train', size=(160, 36))
+		self.btn_start = wx.Button(self, label='Start Training', size=(140, 34))
 		self.btn_start.Bind(wx.EVT_BUTTON, self._on_start)
-		self.btn_cancel = wx.Button(self, label='Cancel', size=(100, 36))
+		self.btn_cancel = wx.Button(self, label='Cancel', size=(90, 34))
 		self.btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel)
-		btns.Add(self.btn_start, 0, wx.RIGHT, 8)
-		btns.Add(self.btn_cancel, 0)
+		btns.Add(self.btn_start, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		btns.Add(self.btn_cancel, 0, wx.ALIGN_CENTER_VERTICAL)
 		root.Add(btns, 0, wx.EXPAND | wx.ALL, 14)
 
 		self.SetSizer(root)
@@ -405,6 +406,14 @@ class AutoAnnotateDialog(wx.Dialog):
 		grid.Add(self.choice_sort, 1, wx.EXPAND)
 		root.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 12)
 
+		caps = self.project_state.class_max_counts()
+		cap_txt = (
+			'Class count caps: ' + ', '.join(f'{k} <= {v}' for k, v in caps.items())
+			if caps
+			else 'Class count caps: none (edit class limits in sidebar)'
+		)
+		root.Add(wx.StaticText(self, label=cap_txt), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
 		self.lbl_prog = wx.StaticText(self, label='Ready.')
 		root.Add(self.lbl_prog, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
 		self.gauge = wx.Gauge(self, range=1, size=(-1, 18))
@@ -453,6 +462,7 @@ class AutoAnnotateDialog(wx.Dialog):
 			self.annotator_dir,
 			targets,
 			score_floor=floor,
+			max_counts=self.project_state.class_max_counts(),
 			on_progress=lambda d, t, n: wx.CallAfter(self._on_progress, d, t, n),
 			on_finished=lambda r, e: wx.CallAfter(self._on_finished, r, e),
 		)
